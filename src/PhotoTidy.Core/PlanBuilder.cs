@@ -4,121 +4,146 @@ public static class PlanBuilder
 {
     public static OrganizePlan Build(IEnumerable<ScannedMedia> media, string outputDirectory, IReadOnlyList<string>? scanWarnings = null)
     {
-        if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("輸出資料夾不可空白", nameof(outputDirectory));
+        if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("Output directory is required.");
         var root = Path.GetFullPath(outputDirectory);
-        var files = media.OrderBy(x => x.SourcePath, StringComparer.OrdinalIgnoreCase).ToArray();
-        var contexts = files.Select(x => new Context(x, CaptureTimeSelector.Select(x.Metadata))).ToArray();
-        foreach (var context in contexts.Where(x => x.Media.Metadata.Warnings.Any(w => w.Contains("配對識別資訊彼此衝突"))))
-        {
-            context.PairStatus = PairStatus.NeedsReview;
-            context.Evidence.Add(new("ContentIdentifier", context.Media.Metadata.ContentIdentifier, "同一檔案有不一致識別資訊，需人工確認"));
-        }
+        var contexts = media.OrderBy(x => x.SourcePath, StringComparer.OrdinalIgnoreCase)
+            .Select(x => new Context(x, CaptureTimeSelector.Select(x.Metadata))).ToArray();
+        var sources = contexts.Select(x => Path.GetFullPath(x.Media.SourcePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        foreach (var context in contexts.Where(x => x.Media.Metadata.Warnings.Contains("Conflicting ContentIdentifier tags")))
+            Review(context, "Conflicting ContentIdentifier tags in one file");
+
         foreach (var group in contexts.Where(x => !string.IsNullOrWhiteSpace(x.Media.Metadata.ContentIdentifier))
                      .GroupBy(x => x.Media.Metadata.ContentIdentifier!, StringComparer.Ordinal))
         {
             var members = group.ToArray();
-            if (members.Length == 2 && members.All(x => x.PairStatus != PairStatus.NeedsReview &&
-                    !x.Time.Warnings.Any(w => w.Contains("拍攝時間衝突"))) && members.Count(x => x.Media.Kind == MediaKind.Photo) == 1)
+            if (members.Length != 2 || members.Count(x => x.Media.Kind == MediaKind.Photo) != 1)
             {
-                var photo = members.Single(x => x.Media.Kind == MediaKind.Photo);
-                var video = members.Single(x => x.Media.Kind == MediaKind.Video);
-                if (photo.Time.LocalTime is { } photoTime && video.Time.LocalTime is { } videoTime &&
-                    Math.Abs((photoTime - videoTime).TotalMinutes) > 2)
-                {
-                    foreach (var member in members) member.Warnings.Add("Live Photo 兩端拍攝時間衝突");
-                    foreach (var member in members)
-                    {
-                        member.PairStatus = PairStatus.NeedsReview;
-                        member.Evidence.Add(new("ContentIdentifier", group.Key, "識別資訊一致，但照片與影片拍攝時間衝突"));
-                    }
-                }
-                else
-                {
-                    foreach (var member in members)
-                    {
-                        member.PairStatus = PairStatus.Confirmed;
-                        member.PairId = group.Key;
-                        member.Evidence.Add(new("ContentIdentifier", group.Key, "照片與影片識別資訊一致，確認配對"));
-                        if (member.Time.LocalTime is null && (photo.Time.LocalTime ?? video.Time.LocalTime) is { } inherited && member.Time.Warnings.Count == 1 && member.Time.Warnings[0] == "拍攝時間待確認")
-                        {
-                            member.InheritedTime = inherited;
-                            member.Evidence.Add(new("已確認配對媒體拍攝時間", inherited.ToString("yyyy-MM-dd HH:mm:ss"), "由有可靠時間的配對媒體繼承"));
-                            member.Warnings.Remove("拍攝時間待確認");
-                        }
-                    }
-                }
+                foreach (var member in members) Review(member, $"ContentIdentifier {group.Key} does not identify exactly one photo and one video");
+                continue;
             }
-            else
+            var photo = members.Single(x => x.Media.Kind == MediaKind.Photo);
+            var video = members.Single(x => x.Media.Kind == MediaKind.Video);
+            if (members.Any(x => x.PairStatus == PairStatus.NeedsReview || x.Time.Warnings.Any(w => w != "Capture time needs review")))
             {
-                foreach (var member in members)
+                foreach (var member in members) Review(member, "Pair has ambiguous time or identifier metadata");
+                continue;
+            }
+            if (photo.Time.LocalTime is { } pt && video.Time.LocalTime is { } vt &&
+                CaptureTimeSelector.Conflicts(pt, photo.Time.Offset, vt, video.Time.Offset))
+            {
+                foreach (var member in members) Review(member, "Live Photo capture times conflict or have incomparable offsets");
+                continue;
+            }
+            foreach (var member in members)
+            {
+                member.PairStatus = PairStatus.Confirmed;
+                member.PairId = group.Key;
+                member.Evidence.Add(new("ContentIdentifier", group.Key, "Unique photo/video match"));
+                var counterpart = member == photo ? video : photo;
+                if (member.Time.LocalTime is null && member.Time.Warnings.SequenceEqual(["Capture time needs review"]) &&
+                    counterpart.Time.LocalTime is { } inherited)
                 {
-                    member.PairStatus = PairStatus.NeedsReview;
-                    member.Warnings.Add("Live Photo 識別資訊或拍攝時間無法確認唯一配對");
-                    member.Evidence.Add(new("ContentIdentifier", group.Key, "無法確認唯一照片與影片配對"));
+                    member.InheritedTime = inherited;
+                    member.Evidence.Add(new("Inherited capture time", counterpart.Media.SourcePath, "Taken from confirmed pair with reliable capture time"));
+                    member.Warnings.Remove("Capture time needs review");
                 }
             }
         }
-        // A matching basename is a hint, never proof of a Live Photo relationship.
-        foreach (var group in contexts.GroupBy(x => Path.GetFileNameWithoutExtension(x.Media.SourcePath), StringComparer.OrdinalIgnoreCase))
+        // Names are hints only within a single source directory. A mismatched ID or
+        // a missing ID makes both sides of the apparent pair require review.
+        foreach (var group in contexts.GroupBy(x => (Directory: Path.GetDirectoryName(x.Media.SourcePath) ?? "",
+                     Name: Path.GetFileNameWithoutExtension(x.Media.SourcePath)), new DirectoryNameComparer()))
         {
             var members = group.ToArray();
-            if (members.Any(x => x.Media.Kind == MediaKind.Photo) && members.Any(x => x.Media.Kind == MediaKind.Video))
-            {
-                foreach (var member in members.Where(x => x.PairStatus != PairStatus.Confirmed))
-                {
-                    member.PairStatus = PairStatus.NeedsReview;
-                    member.Warnings.Add("照片與影片同檔名但缺少唯一且一致的配對識別資訊");
-                    member.Evidence.Add(new("檔名", group.Key, "只能提示可能配對，需人工確認"));
-                }
-            }
+            if (!members.Any(x => x.Media.Kind == MediaKind.Photo) || !members.Any(x => x.Media.Kind == MediaKind.Video)) continue;
+            if (members.Length == 2 && members.All(x => x.PairStatus == PairStatus.Confirmed) && members[0].PairId == members[1].PairId) continue;
+            foreach (var member in members) Review(member, $"Same basename in source directory: {group.Key.Name}; identifier missing, ambiguous or contradictory");
         }
+        foreach (var group in contexts.Where(x => x.Media.Metadata.ContentIdentifier is not null)
+                     .GroupBy(x => x.Media.Metadata.ContentIdentifier!, StringComparer.Ordinal))
+            if (group.Any(x => x.PairStatus == PairStatus.NeedsReview) && group.Any(x => x.PairStatus == PairStatus.Confirmed))
+                foreach (var member in group) Review(member, "Confirmed counterpart requires pair review");
 
         var reserved = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var items = new List<PlanItem>();
         foreach (var context in contexts)
         {
-            var mediaFile = context.Media;
-            var time = context.Time.LocalTime ?? context.InheritedTime;
-            var category = context.PairStatus == PairStatus.NeedsReview ? PlanCategory.PairNeedsReview :
-                time is null ? PlanCategory.DateNeedsReview : PlanCategory.Dated;
-            var folder = category switch
+            if (context.Target is not null) continue;
+            var pair = context.PairStatus == PairStatus.Confirmed
+                ? contexts.Where(x => x.PairStatus == PairStatus.Confirmed && x.PairId == context.PairId).ToArray()
+                : new[] { context };
+            var namingSource = pair.Length == 2 ? pair.Single(x => x.Media.Kind == MediaKind.Photo) : context;
+            var stem = Path.GetFileNameWithoutExtension(namingSource.Media.SourcePath);
+            var namingTime = namingSource.Time.LocalTime ?? namingSource.InheritedTime;
+            foreach (var member in pair)
+                member.Evidence.Add(new("Target name", namingSource.Media.SourcePath,
+                    pair.Length == 2 ? "Photo basename and photo local time shared by confirmed pair" : "Original basename"));
+            var candidates = pair.Select(member =>
             {
-                PlanCategory.PairNeedsReview => Path.Combine(root, "待確認", "配對待確認"),
-                PlanCategory.DateNeedsReview => Path.Combine(root, "待確認", "日期待確認"),
-                _ => Path.Combine(root, time!.Value.ToString("yyyy"), time.Value.ToString("yyyyMM"))
-            };
-            var original = Path.GetFileName(mediaFile.SourcePath);
-            var name = category == PlanCategory.Dated ? $"{time:yyyyMMdd_HHmmss}_{original}" : original;
-            var target = Path.Combine(folder, name);
-            var n = 2;
-            while (reserved.Contains(target) || File.Exists(target) || Directory.Exists(target))
+                var time = member.Time.LocalTime ?? member.InheritedTime;
+                var category = member.PairStatus == PairStatus.NeedsReview ? PlanCategory.PairNeedsReview :
+                    time is null ? PlanCategory.DateNeedsReview : PlanCategory.Dated;
+                var targetTime = pair.Length == 2 ? namingTime : time;
+                var folder = category switch
+                {
+                    PlanCategory.PairNeedsReview => Path.Combine(root, "待確認", "配對待確認"),
+                    PlanCategory.DateNeedsReview => Path.Combine(root, "待確認", "日期待確認"),
+                    _ => Path.Combine(root, targetTime!.Value.ToString("yyyy"), targetTime.Value.ToString("yyyyMM"))
+                };
+                var basename = category == PlanCategory.Dated ? $"{targetTime:yyyyMMdd_HHmmss}_{stem}" : stem;
+                return (member, time, category, folder, basename, extension: Path.GetExtension(member.Media.SourcePath));
+            }).ToArray();
+            var n = 1;
+            while (true)
             {
-                context.Warnings.Add($"目標同名衝突：{target}");
-                target = Path.Combine(folder, $"{Path.GetFileNameWithoutExtension(name)}__{n++}{Path.GetExtension(name)}");
+                var suffix = n == 1 ? "" : $"__{n}";
+                var targets = candidates.Select(c => Path.Combine(c.folder, c.basename + suffix + c.extension)).ToArray();
+                var collisions = targets.Where(t => sources.Contains(t) || reserved.Contains(t) || File.Exists(t) || Directory.Exists(t)).ToArray();
+                if (collisions.Length == 0 && targets.Distinct(StringComparer.OrdinalIgnoreCase).Count() == targets.Length)
+                {
+                    for (var i = 0; i < candidates.Length; i++)
+                    {
+                        var c = candidates[i];
+                        c.member.Target = targets[i];
+                        reserved.Add(targets[i]);
+                        c.member.Evidence.Add(new("Target suffix", suffix, n == 1 ? "No conflict" : "Shared group suffix after target conflict"));
+                        items.Add(new(c.member.Media.SourcePath, targets[i], c.category, c.member.PairStatus, c.member.PairId,
+                            c.time, c.member.Media.Metadata.Gps, c.member.Evidence, c.member.Warnings.Distinct().ToArray()));
+                    }
+                    break;
+                }
+                foreach (var member in pair)
+                    foreach (var collision in collisions) member.Warnings.Add($"Target conflict: {collision}");
+                n++;
             }
-            reserved.Add(target);
-            items.Add(new(mediaFile.SourcePath, target, category, context.PairStatus, context.PairId,
-                time, mediaFile.Metadata.Gps, context.Evidence, context.Warnings.Distinct().ToArray()));
         }
-        return new(items, scanWarnings ?? []);
+        return new(items.OrderBy(x => x.SourcePath, StringComparer.OrdinalIgnoreCase).ToArray(), scanWarnings ?? []);
     }
 
-    private sealed class Context
+    private static void Review(Context context, string reason)
     {
-        public ScannedMedia Media { get; }
-        public TimeDecision Time { get; }
+        context.PairStatus = PairStatus.NeedsReview;
+        context.PairId = null;
+        context.InheritedTime = null;
+        context.Warnings.Add(reason);
+        context.Evidence.Add(new("Pair", context.Media.Metadata.ContentIdentifier, reason));
+    }
+    private sealed class DirectoryNameComparer : IEqualityComparer<(string Directory, string Name)>
+    {
+        public bool Equals((string Directory, string Name) x, (string Directory, string Name) y) =>
+            StringComparer.OrdinalIgnoreCase.Equals(x.Directory, y.Directory) && StringComparer.OrdinalIgnoreCase.Equals(x.Name, y.Name);
+        public int GetHashCode((string Directory, string Name) obj) =>
+            HashCode.Combine(StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Directory), StringComparer.OrdinalIgnoreCase.GetHashCode(obj.Name));
+    }
+    private sealed class Context(ScannedMedia media, TimeDecision time)
+    {
+        public ScannedMedia Media { get; } = media;
+        public TimeDecision Time { get; } = time;
         public DateTime? InheritedTime { get; set; }
         public PairStatus PairStatus { get; set; }
         public string? PairId { get; set; }
-        public List<Evidence> Evidence { get; }
-        public List<string> Warnings { get; }
-        public Context(ScannedMedia media, TimeDecision time)
-        {
-            Media = media;
-            Time = time;
-            PairStatus = PairStatus.NotApplicable;
-            Evidence = media.Metadata.Evidence.Concat(time.Evidence).ToList();
-            Warnings = media.Metadata.Warnings.Concat(time.Warnings).ToList();
-        }
+        public string? Target { get; set; }
+        public List<Evidence> Evidence { get; } = media.Metadata.Evidence.Concat(time.Evidence).ToList();
+        public List<string> Warnings { get; } = media.Metadata.Warnings.Concat(time.Warnings).ToList();
     }
 }

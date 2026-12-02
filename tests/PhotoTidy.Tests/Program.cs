@@ -1,113 +1,196 @@
 using PhotoTidy.Core;
 
 var passed = 0;
-void Check(bool condition, string message)
+var skipped = 0;
+void Check(bool value, string reason) { if (!value) throw new Exception(reason); }
+void Run(string name, Action action)
 {
-    if (!condition) throw new Exception(message);
+    try { action(); passed++; Console.WriteLine($"PASS {name}"); }
+    catch (SkipTestException ex) { skipped++; Console.WriteLine($"SKIP {name}: {ex.Message}"); }
 }
-void Run(string name, Action test)
-{
-    test();
-    passed++;
-    Console.WriteLine($"PASS {name}");
-}
-static CaptureCandidate At(string tag, int day, int hour = 12, int priority = 0) =>
-    new(tag, "2026:11:" + day, new DateTime(2026, 11, day, hour, 0, 0), null, priority);
-static ScannedMedia Media(string file, MediaKind kind, string? id = null, params CaptureCandidate[] times) =>
-    new(Path.Combine("C:\\source", file), kind, new(times, null, id, [], []));
-var output = Path.Combine(Path.GetTempPath(), "PhotoTidy-tests-" + Guid.NewGuid().ToString("N"));
+static CaptureCandidate At(int hour = 12, int day = 20, int priority = 0, TimeSpan? offset = null) =>
+    new("Time" + priority, $"2026:11:{day} {hour}:00:00", new DateTime(2026, 11, day, hour, 0, 0), offset, priority);
+static ScannedMedia Media(string name, MediaKind kind, string? id = null, params CaptureCandidate[] times) =>
+    new(Path.Combine(Path.GetTempPath(), "photo-tidy-test-input", name), kind, new(times, null, id, [], []));
+var output = Path.Combine(Path.GetTempPath(), "photo-tidy-test-output-" + Guid.NewGuid().ToString("N"));
 
-Run("有衝突的時間進入日期待確認並保留各欄位依據", () =>
+Run("same instant with different offsets", () =>
 {
-    var plan = PlanBuilder.Build([Media("IMG_1.HEIC", MediaKind.Photo, null, At("EXIF", 20), At("XMP", 21, priority: 1))], output);
-    Check(plan.Items.Single().Category == PlanCategory.DateNeedsReview, "conflict category");
-    Check(plan.Items.Single().Evidence.Count(x => x.Conclusion.Contains("拍攝時間")) == 2, "time evidence");
-    Check(plan.Items.Single().Warnings.Any(x => x.Contains("衝突")), "conflict warning");
+    var decision = CaptureTimeSelector.Select(new([At(12, offset: TimeSpan.FromHours(8)), At(4, priority: 1, offset: TimeSpan.Zero)], null, null, [], []));
+    Check(decision.LocalTime?.Hour == 12 && decision.Warnings.Count == 0, "same instant");
 });
-Run("無拍攝時間且無 GPS 進入日期待確認", () =>
+Run("time without comparable offset requires review", () =>
 {
-    var item = PlanBuilder.Build([Media("IMG_2.DNG", MediaKind.Photo)], output).Items.Single();
-    Check(item.TargetPath.Contains(Path.Combine("待確認", "日期待確認")), "no date destination");
+    var decision = CaptureTimeSelector.Select(new([At(offset: TimeSpan.FromHours(8)), At(priority: 1)], null, null, [], []));
+    Check(decision.LocalTime is null && decision.Evidence.Count == 2, "missing offset");
 });
-Run("同名計畫與已存在目標均不覆蓋", () =>
+Run("conflicting capture times preserve candidates", () =>
 {
-    Directory.CreateDirectory(Path.Combine(output, "2026", "202611"));
-    var file = "20261120_120000_IMG_3.jpg";
-    File.WriteAllText(Path.Combine(output, "2026", "202611", file), "existing");
+    var decision = CaptureTimeSelector.Select(new([At(), At(day: 21, priority: 1)], null, null, [], []));
+    Check(decision.LocalTime is null && decision.Evidence.Count == 2, "time conflict");
+});
+Run("invalid explicit offset remains visible and requires review", () =>
+{
+    var metadata = ExifToolReader.ParseJson("""[{"ExifIFD:DateTimeOriginal":"2026:11:20 12:00:00","ExifIFD:OffsetTimeOriginal":"+99:00","Keys:CreationDate":"2026:11:20 12:00:00+08:00"}]""");
+    Check(CaptureTimeSelector.Select(metadata).LocalTime is null && metadata.Evidence.Any(e => e.Value!.Contains("+99:00")), "invalid offset");
+});
+Run("invalid inline offset and bare QuickTime create date", () =>
+{
+    var metadata = ExifToolReader.ParseJson("""[{"Keys:CreationDate":"2026:11:20 12:00:00+15:00","QuickTime:CreateDate":"2026:11:20 12:00:00"}]""");
+    Check(metadata.CaptureTimes.Count == 0 && metadata.Warnings.Count > 0, "untrusted time");
+});
+Run("GPS signed and missing, date independent", () =>
+{
+    var metadata = ExifToolReader.ParseJson("""[{"ExifIFD:DateTimeOriginal":"2026:11:20 12:00:00","Keys:GPSCoordinates":"+25.3-121.5/"}]""");
+    Check(metadata.Gps?.Longitude == -121.5, "signed GPS");
+    var missing = ExifToolReader.ParseJson("""[{"ExifIFD:DateTimeOriginal":"2026:11:20 12:00:00","GPS:GPSLatitude":100,"GPS:GPSLongitude":120}]""");
+    Check(missing.Gps is null && CaptureTimeSelector.Select(missing).LocalTime is not null, "invalid GPS no date impact");
+});
+Run("repeated ExifTool JSON field requires review", () =>
+{
+    var metadata = ExifToolReader.ParseJson("""[{"ExifIFD:DateTimeOriginal":"2026:11:20 12:00:00","ExifIFD:DateTimeOriginal":"2026:11:21 12:00:00"}]""");
+    Check(CaptureTimeSelector.Select(metadata).LocalTime is null &&
+        metadata.Evidence.Any(e => e.Conclusion.Contains("Repeated")), "duplicate JSON key");
+});
+Run("conflicting identifier tags cannot confirm a pair", () =>
+{
+    var metadata = ExifToolReader.ParseJson("""[{"Keys:ContentIdentifier":"one","ItemList:ContentIdentifier":"two","ExifIFD:DateTimeOriginal":"2026:11:20 12:00:00"}]""");
+    var photo = Media("P.HEIC", MediaKind.Photo, "one", At()) with { Metadata = metadata };
+    var plan = PlanBuilder.Build([photo, Media("V.MOV", MediaKind.Video, "one", At())], output);
+    Check(plan.Items.All(x => x.PairStatus == PairStatus.NeedsReview), "identifier conflict propagates");
+});
+Run("same instant Live Photo and inherited time share name", () =>
+{
+    var pair = PlanBuilder.Build([
+        Media("PHOTO.HEIC", MediaKind.Photo, "id", At(12, offset: TimeSpan.FromHours(8))),
+        Media("VIDEO.MOV", MediaKind.Video, "id", At(4, offset: TimeSpan.Zero))], output);
+    Check(pair.Items.All(x => x.PairStatus == PairStatus.Confirmed && x.Category == PlanCategory.Dated), "offset pair");
+    Check(Path.GetFileNameWithoutExtension(pair.Items[0].TargetPath) == Path.GetFileNameWithoutExtension(pair.Items[1].TargetPath), "shared name");
+    var inherited = PlanBuilder.Build([
+        Media("PHOTO.HEIC", MediaKind.Photo, "inherited", At()), Media("VIDEO.MOV", MediaKind.Video, "inherited")], output);
+    Check(inherited.Items.All(x => x.Category == PlanCategory.Dated) &&
+        inherited.Items.Single(x => x.SourcePath.EndsWith(".MOV")).Evidence.Any(e => e.Field == "Inherited capture time"), "inherit evidence");
+});
+Run("Live Photo conflicting instant and missing offset require review", () =>
+{
+    foreach (var (photo, video) in new[] {
+        (At(12, offset: TimeSpan.FromHours(8)), At(13, offset: TimeSpan.FromHours(8))),
+        (At(12), At(12, offset: TimeSpan.FromHours(8))) })
+    {
+        var pair = PlanBuilder.Build([Media("A.HEIC", MediaKind.Photo, "conflict", photo), Media("B.MOV", MediaKind.Video, "conflict", video)], output);
+        Check(pair.Items.All(x => x.Category == PlanCategory.PairNeedsReview), "incomparable or conflicting pair");
+    }
+});
+Run("different local dates for same instant share target folder", () =>
+{
+    var photo = new CaptureCandidate("EXIF", "2026:11:21 01:00:00+09:00", new DateTime(2026, 11, 21, 1, 0, 0), TimeSpan.FromHours(9), 0);
+    var video = new CaptureCandidate("Keys", "2026:11:20 16:00:00Z", new DateTime(2026, 11, 20, 16, 0, 0), TimeSpan.Zero, 0);
+    var plan = PlanBuilder.Build([Media("P.HEIC", MediaKind.Photo, "midnight", photo), Media("V.MOV", MediaKind.Video, "midnight", video)], output);
+    Check(plan.Items.All(x => x.PairStatus == PairStatus.Confirmed) &&
+        plan.Items.Select(x => Path.GetDirectoryName(x.TargetPath)).Distinct().Count() == 1 &&
+        plan.Items.Select(x => Path.GetFileNameWithoutExtension(x.TargetPath)).Distinct().Count() == 1, "one target base");
+});
+Run("ambiguous ID and contradictory same basename", () =>
+{
+    var ambiguous = PlanBuilder.Build([Media("A.HEIC", MediaKind.Photo, "dup", At()),
+        Media("B.HEIC", MediaKind.Photo, "dup", At()), Media("C.MOV", MediaKind.Video, "dup", At())], output);
+    Check(ambiguous.Items.All(x => x.Category == PlanCategory.PairNeedsReview), "duplicate ID");
+    var contradictory = PlanBuilder.Build([Media("A.HEIC", MediaKind.Photo, "one", At()),
+        Media("A.MOV", MediaKind.Video, "two", At())], output);
+    Check(contradictory.Items.All(x => x.Category == PlanCategory.PairNeedsReview), "contradictory IDs");
+});
+Run("basename hint is scoped to source directory", () =>
+{
+    var elsewhere = Media("A.MOV", MediaKind.Video, null, At()) with { SourcePath = Path.Combine(Path.GetTempPath(), "other-input", "A.MOV") };
+    var plan = PlanBuilder.Build([Media("A.HEIC", MediaKind.Photo, null, At()), elsewhere], output);
+    Check(plan.Items.All(x => x.PairStatus == PairStatus.NotApplicable), "cross-directory basename");
+    var local = PlanBuilder.Build([Media("A.HEIC", MediaKind.Photo, null, At()), Media("A.MOV", MediaKind.Video, null, At())], output);
+    Check(local.Items.All(x => x.PairStatus == PairStatus.NeedsReview), "local hint");
+    var oneSided = PlanBuilder.Build([Media("A.HEIC", MediaKind.Photo, "known", At()), Media("A.MOV", MediaKind.Video, null, At())], output);
+    Check(oneSided.Items.All(x => x.PairStatus == PairStatus.NeedsReview), "one-sided identifier");
+});
+Run("single-side collision suffixes complete pair", () =>
+{
+    var folder = Path.Combine(output, "2026", "202611");
+    Directory.CreateDirectory(folder);
+    var collision = Path.Combine(folder, "20261120_120000_PHOTO.HEIC");
+    File.WriteAllText(collision, "preserve");
     try
     {
-        var plan = PlanBuilder.Build([
-            Media("IMG_3.jpg", MediaKind.Photo, null, At("EXIF", 20)),
-            new ScannedMedia(Path.Combine("C:\\other", "IMG_3.jpg"), MediaKind.Photo,
-                new([At("EXIF", 20)], null, null, [], []))], output);
-        Check(plan.Items[0].TargetPath != plan.Items[1].TargetPath, "unique plan targets");
-        Check(plan.Items.All(x => x.Warnings.Any(w => w.Contains("同名"))), "conflict warnings");
-        Check(File.ReadAllText(Path.Combine(output, "2026", "202611", file)) == "existing", "existing untouched");
+        var pair = PlanBuilder.Build([Media("PHOTO.HEIC", MediaKind.Photo, "pair", At()),
+            Media("VIDEO.MOV", MediaKind.Video, "pair", At())], output);
+        Check(pair.Items.All(x => Path.GetFileNameWithoutExtension(x.TargetPath).EndsWith("__2")), "group suffix");
+        Check(pair.Items.All(x => x.Warnings.Any(w => w.Contains("Target conflict"))) && File.ReadAllText(collision) == "preserve", "collision evidence");
     }
     finally { Directory.Delete(output, true); }
 });
-Run("一致識別資訊的 Live Photo 共用照片拍攝時間", () =>
-{
-    var plan = PlanBuilder.Build([
-        Media("IMG_4.HEIC", MediaKind.Photo, "live-42", At("EXIF", 20)),
-        Media("IMG_4.MOV", MediaKind.Video, "live-42")], output);
-    Check(plan.Items.All(x => x.PairStatus == PairStatus.Confirmed && x.Category == PlanCategory.Dated), "pair status");
-    Check(plan.Items.Select(x => x.CaptureTime).Distinct().Count() == 1, "inherited time");
-});
-Run("同檔名但缺識別資訊進入配對待確認", () =>
-{
-    var plan = PlanBuilder.Build([
-        Media("IMG_5.HEIC", MediaKind.Photo, null, At("EXIF", 20)),
-        Media("IMG_5.MOV", MediaKind.Video, null, At("Keys", 20))], output);
-    Check(plan.Items.All(x => x.Category == PlanCategory.PairNeedsReview), "weak filename hint");
-});
-Run("重複識別資訊不做任意配對", () =>
-{
-    var plan = PlanBuilder.Build([
-        Media("A.HEIC", MediaKind.Photo, "duplicate", At("EXIF", 20)),
-        Media("B.HEIC", MediaKind.Photo, "duplicate", At("EXIF", 20)),
-        Media("A.MOV", MediaKind.Video, "duplicate")], output);
-    Check(plan.Items.All(x => x.Category == PlanCategory.PairNeedsReview), "ambiguous identifier");
-});
-Run("ExifTool JSON 解析時區、GPS 與配對識別資訊", () =>
-{
-    var metadata = ExifToolReader.ParseJson("""[{"ExifIFD:DateTimeOriginal":"2026:11:20 13:14:15","ExifIFD:OffsetTimeOriginal":"+09:00","GPS:GPSLatitude":35.1,"GPS:GPSLongitude":139.2,"Keys:ContentIdentifier":"id-123"}]""");
-    Check(metadata.CaptureTimes.Single().Offset == TimeSpan.FromHours(9), "offset");
-    Check(metadata.Gps?.Latitude == 35.1 && metadata.ContentIdentifier == "id-123", "gps/id");
-});
-Run("有拍攝時間而沒有 GPS 仍照日期分類", () =>
-{
-    var plan = PlanBuilder.Build([Media("IMG_6.PNG", MediaKind.Photo, null, At("XMP", 20))], output);
-    Check(plan.Items.Single().Category == PlanCategory.Dated, "gps must not be required");
-});
-Run("Live Photo 兩端日期衝突進入配對待確認", () =>
-{
-    var plan = PlanBuilder.Build([
-        Media("IMG_7.HEIC", MediaKind.Photo, "pair", At("EXIF", 20)),
-        Media("IMG_7.MOV", MediaKind.Video, "pair", At("Keys", 21))], output);
-    Check(plan.Items.All(x => x.Category == PlanCategory.PairNeedsReview), "pair date conflict");
-});
-Run("掃描預覽不建立輸出資料夾或修改輸入檔案", () =>
+Run("multiple overlapping inputs skip output and preserve media", () =>
 {
     var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-scan-" + Guid.NewGuid().ToString("N"));
-    var input = Path.Combine(root, "input");
+    var child = Path.Combine(root, "child");
     var destination = Path.Combine(root, "preview");
-    Directory.CreateDirectory(input);
-    var source = Path.Combine(input, "IMG_8.HEIF");
-    File.WriteAllText(source, "keep-original-bytes");
+    Directory.CreateDirectory(child);
+    Directory.CreateDirectory(destination);
+    var source = Path.Combine(child, "A.HEIF");
+    var existing = Path.Combine(destination, "existing.jpg");
+    File.WriteAllText(source, "source");
+    File.WriteAllText(existing, "existing");
+    var before = File.GetLastWriteTimeUtc(source);
     try
     {
-        var plan = new MediaScanner(new StubReader()).PreviewAsync([input], destination).GetAwaiter().GetResult();
-        Check(plan.Items.Single().Category == PlanCategory.Dated, "preview item");
-        Check(!Directory.Exists(destination), "no destination directory");
-        Check(File.ReadAllText(source) == "keep-original-bytes", "source unchanged");
+        var plan = new MediaScanner(new StubReader()).PreviewAsync([root, child, root], destination).GetAwaiter().GetResult();
+        Check(plan.Items.Count == 1 && File.ReadAllText(source) == "source" && File.GetLastWriteTimeUtc(source) == before, "read only and deduplicated");
+        Check(File.ReadAllText(existing) == "existing", "existing output unchanged");
+        Check(!Directory.Exists(Path.Combine(root, "new-preview")), "no new output");
+        var newPreview = Path.Combine(root, "new-preview");
+        new MediaScanner(new StubReader()).PreviewAsync([child], newPreview).GetAwaiter().GetResult();
+        Check(!Directory.Exists(newPreview), "new output not created");
+        var rejected = false;
+        try { new MediaScanner(new StubReader()).PreviewAsync([root], root).GetAwaiter().GetResult(); }
+        catch (ArgumentException) { rejected = true; }
+        Check(rejected, "same root rejected");
     }
     finally { Directory.Delete(root, true); }
 });
-Console.WriteLine($"{passed} tests passed");
+Run("linked entry is skipped when symlink creation is supported", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-link-" + Guid.NewGuid().ToString("N"));
+    var external = Path.Combine(Path.GetTempPath(), "PhotoTidy-linked-target-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    Directory.CreateDirectory(external);
+    File.WriteAllText(Path.Combine(external, "outside.jpg"), "x");
+    try
+    {
+        var link = Path.Combine(root, "link");
+        try { Directory.CreateSymbolicLink(link, external); }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or PlatformNotSupportedException)
+        { throw new SkipTestException("Symlink creation unavailable", ex); }
+        var plan = new MediaScanner(new StubReader()).PreviewAsync([root], root + "-output").GetAwaiter().GetResult();
+        Check(plan.Items.Count == 0 && plan.ScanWarnings.Any(w => w.Contains("linked")), "link skipped");
+    }
+    finally { Directory.Delete(root, true); Directory.Delete(external, true); }
+});
+Run("ExifTool unavailable aborts whole preview", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-missing-tool-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    File.WriteAllText(Path.Combine(root, "A.jpg"), "x");
+    try
+    {
+        var failed = false;
+        try { new MediaScanner(new ExifToolReader("missing-exiftool-" + Guid.NewGuid().ToString("N"))).PreviewAsync([root], root + "-output").GetAwaiter().GetResult(); }
+        catch (ExifToolUnavailableException) { failed = true; }
+        Check(failed, "global tool failure");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Console.WriteLine($"{passed} passed, {skipped} skipped");
+
+sealed class SkipTestException(string message, Exception inner) : Exception(message, inner);
 
 sealed class StubReader : IMetadataReader
 {
     public Task<MediaMetadata> ReadAsync(string sourcePath, CancellationToken cancellationToken = default) =>
-        Task.FromResult(new MediaMetadata([new("ExifIFD:DateTimeOriginal", "2026:11:20 12:00:00", new DateTime(2026, 11, 20, 12, 0, 0), null, 0)], null, null, [], []));
+        Task.FromResult(new MediaMetadata([new("ExifIFD:DateTimeOriginal", "2026:11:20 12:00:00",
+            new DateTime(2026, 11, 20, 12, 0, 0), null, 0)], null, null, [], []));
 }

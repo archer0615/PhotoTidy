@@ -1,27 +1,31 @@
 # PhotoTidy
 
-Windows 本機照片與影片整理工具的**唯讀預覽原型**。核心 `PhotoTidy.Core` 不依賴 UI，提供 WinUI 3 可直接引用的 `OrganizePlan`、`PlanItem`、`MediaMetadata` 等模型。沒有資料庫、網路呼叫或雲端服務；CLI 不建立輸出資料夾，也不搬移、刪除、覆蓋或修改媒體。
+Windows 本機照片與影片整理計畫的唯讀原型。Core 不依賴 UI、資料庫或雲端服務。CLI 只讀取來源與既有目標路徑，輸出預覽；不建立輸出資料夾，也不複製、搬移、刪除、改名或覆蓋媒體檔。
 
-## 需求與執行
+## 執行
 
-- 安裝 [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0) 與本機 [ExifTool](https://exiftool.org/)；ExifTool 需在 PATH，或以 `--exiftool` 指定執行檔。
-- 輸入可重複提供，掃描副檔名 HEIC、HEIF、JPG、JPEG、PNG、DNG、MOV、MP4，遞迴讀取一般資料夾，跳過連結及預定輸出資料夾。
+需安裝 .NET 10 SDK 與 ExifTool；ExifTool 可放在 PATH，或指定完整路徑。支援 HEIC、HEIF、JPG、JPEG、PNG、DNG、MOV、MP4。
 
 ```powershell
+dotnet build src/PhotoTidy.Core/PhotoTidy.Core.csproj
+dotnet build src/PhotoTidy.Cli/PhotoTidy.Cli.csproj
+dotnet build tests/PhotoTidy.Tests/PhotoTidy.Tests.csproj
+dotnet run --project tests/PhotoTidy.Tests
 dotnet run --project src/PhotoTidy.Cli -- --input "D:\iPhone" --input "E:\Archive" --output "D:\PhotoTidy-Preview" --exiftool "C:\Tools\exiftool.exe"
 dotnet run --project src/PhotoTidy.Cli -- --input "D:\iPhone" --output "D:\PhotoTidy-Preview" --json
-dotnet run --project tests/PhotoTidy.Tests
 ```
 
-`--output` 是**預定目標根目錄**，預覽不會建立它。每筆包含來源路徑、目標路徑、分類、配對狀態與識別碼、拍攝時間、GPS、逐欄依據、警告；`--json` 可供後續 UI 使用。退出碼 0 表示沒有警告，1 表示預覽包含警告，2 表示參數或執行錯誤。
+`--output` 是預定目標根目錄，可以位於輸入資料夾內；掃描會跳過該子樹。與輸入完全相同則拒絕。重疊輸入會去重；輸入／輸出祖先上的連結會拒絕，掃描時遇到連結會跳過並警告。若列舉途中無權限或 I/O 失敗，`ScanWarnings` 會標示「Scan incomplete」與路徑。ExifTool 無法啟動會使整批預覽失敗；單檔讀取失敗才列為待確認。
 
-## 規則
+退出碼：`0` 表示完整且沒有待確認或警告；`1` 表示有待確認、衝突、讀取警告或掃描不完整；`2` 表示參數／環境／整體預覽錯誤。JSON 輸出固定使用 `OrganizePlan` 結構（`Items`、`ScanWarnings`），每個項目有來源、目標、分類、配對狀態與 ID、拍攝時間、GPS、證據及警告；供後續 WinUI 3 使用。文字預覽顯示相同資訊。
 
-1. 優先使用 EXIF `DateTimeOriginal`，其次為 QuickTime `Keys:CreationDate`、`UserData:DateTimeOriginal`、XMP；保留原始欄位與選取理由。不同可靠候選相差超過 2 分鐘則送至 `待確認\日期待確認`。不使用檔案建立／修改時間、檔名或缺少拍攝地時區的 QuickTime `CreateDate` 推算本地拍攝時間。
-2. 可用時間時規劃 `年份\年月\YYYYMMDD_HHMMSS_原檔名`。無可靠時間進 `待確認\日期待確認`；沒有 GPS 不影響日期分類。GPS 只在可讀、有效範圍內顯示。
-3. 唯一一張照片與一段影片的 `ContentIdentifier` 相同才確認 Live Photo。單邊識別資訊、重複識別資訊、同檔名卻缺識別資訊，或配對的時間衝突，均進 `待確認\配對待確認`。已確認配對中一端完全沒有時間時可繼承另一端的可靠時間，並留下依據。
-4. 目標檔名若與現有檔案／資料夾或其他計畫項目衝突，預覽改用 `__2`、`__3` 後綴，並列出警告。所有檢查都是讀取檔案系統；不保證未來真正執行時目標未變，實際複製階段還需重新檢查並採用禁止覆蓋的原子建立。
+## 判斷規則
 
-## 真實 iPhone 樣本驗證
+- 時間候選依序取 `ExifIFD:DateTimeOriginal`、`IFD0:DateTimeOriginal`、`Keys:CreationDate`、`UserData:DateTimeOriginal`、`XMP-exif:DateTimeOriginal`、`XMP-photoshop:DateCreated`。Exif 的 `OffsetTimeOriginal` 和內嵌 offset 會保留。兩端都有 offset 時比較 UTC 瞬間；只有一端有 offset 時送待確認。無效的明示 offset 會保留原值並要求人工確認。超過兩分鐘的衝突也待確認。不使用檔案時間、檔名或缺少可靠時區的 `QuickTime:CreateDate` 猜測拍攝時間。
+- 可靠日期的目標為 `年份\年月\YYYYMMDD_HHMMSS_原檔名`；日期不足為 `待確認\日期待確認`。同一 `ContentIdentifier` 恰好一張照片、一段影片且時間不衝突才確認配對；只有同來源資料夾的同檔名是待確認線索。確認配對的一端可繼承另一端可靠時間，並記錄證據。配對不確定則為 `待確認\配對待確認`。
+- 確認配對共同採用照片原檔名主體及相同日期前綴。若任一目標遇到既有檔案、資料夾、其他計畫項目或來源檔案，整組採用相同 `__2`、`__3` 後綴，記錄衝突。這僅是唯讀預覽；真正複製階段仍須重新檢查並禁止覆蓋。
+- ExifTool 使用 `-json -G1 -a -s -n -api LargeFileSupport=1 -- <path>`。讀取有群組名稱的 EXIF／QuickTime Keys、ItemList、UserData、XMP、GPS 欄位；`-n` 輸出數值 GPS，GPS 南／西方向取負，並限制緯度 ±90、經度 ±180。缺 GPS 不影響日期。ExifTool 的 JSON 即使加 `-a`，同名 JSON key 仍可能被抑制；人工 JSON 重複欄位會要求複核，真實媒體上的同群組重複 tag 尚需樣本確認。參見 [ExifTool JSON 說明](https://exiftool.org/exiftool_pod.html)及 [QuickTime tag](https://exiftool.org/TagNames/QuickTime.html)。
 
-目前測試以假中繼資料和 ExifTool JSON 片段檢查規則；需另用使用者經 Wi-Fi 傳到 Windows、檔名未變更的真實 HEIC/HEIF、JPEG、PNG、DNG、MOV、MP4 樣本驗證各裝置與匯出途徑的 tag 群組、時區與偏移、GPS 符號、Live Photo 雙端 `ContentIdentifier`、慢動作／編輯後影片，以及缺標籤時的待確認結果。不同匯出軟體可能抹除或改寫標籤。先確認唯讀預覽結果，再考慮加入複製功能。
+## 尚待實檔驗證
+
+請提供經 Wi-Fi 傳到 Windows、未改名的 iPhone Live Photo HEIC/HEIF 與 MOV 成對檔，以及各一份 JPEG、PNG、DNG、MP4（若有），最好涵蓋跨時區、GPS 南／西、沒有 GPS、缺一端及重複檔名案例。以 `exiftool -json -G1 -a -s -n -time:all -gps:all -ContentIdentifier -- <path>` 核對實際群組名稱、時間及 offset、GPS 正負號、ContentIdentifier 與重複欄位。人工 JSON 測試不能取代真實 iPhone 媒體驗證。

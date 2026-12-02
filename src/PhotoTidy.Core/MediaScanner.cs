@@ -4,18 +4,23 @@ public sealed class MediaScanner(IMetadataReader reader)
 {
     private static readonly HashSet<string> Photos = new([".heic", ".heif", ".jpg", ".jpeg", ".png", ".dng"], StringComparer.OrdinalIgnoreCase);
     private static readonly HashSet<string> Videos = new([".mov", ".mp4"], StringComparer.OrdinalIgnoreCase);
+    private static readonly StringComparison PathComparison = StringComparison.OrdinalIgnoreCase;
 
     public async Task<OrganizePlan> PreviewAsync(IEnumerable<string> inputDirectories, string outputDirectory,
         CancellationToken cancellationToken = default)
     {
+        if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("Output directory is required.");
         var inputs = inputDirectories.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
-        if (inputs.Length == 0) throw new ArgumentException("至少需要一個輸入資料夾");
+        if (inputs.Length == 0) throw new ArgumentException("At least one input directory is required.");
         foreach (var input in inputs)
+        {
             if (!Directory.Exists(input)) throw new DirectoryNotFoundException(input);
-        var outputRoot = Path.GetFullPath(outputDirectory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        if (inputs.Any(input => string.Equals(input.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar), outputRoot, StringComparison.OrdinalIgnoreCase)))
-            throw new ArgumentException("輸出資料夾不得與輸入資料夾相同");
-
+            CheckAncestorsForLinks(input);
+        }
+        var outputRoot = Path.GetFullPath(outputDirectory);
+        CheckAncestorsForLinks(outputRoot);
+        if (inputs.Any(input => Same(input, outputRoot)))
+            throw new ArgumentException("Output directory must differ from input directory.");
         var warnings = new List<string>();
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var input in inputs) Enumerate(input, outputRoot, paths, warnings, cancellationToken);
@@ -29,14 +34,30 @@ public sealed class MediaScanner(IMetadataReader reader)
                 scanned.Add(new(path, kind, await reader.ReadAsync(path, cancellationToken)));
             }
             catch (OperationCanceledException) { throw; }
+            catch (ExifToolUnavailableException) { throw; }
             catch (Exception ex)
             {
-                warnings.Add($"無法讀取中繼資料：{path}：{ex.Message}");
+                warnings.Add($"Metadata read failed: {path}: {ex.Message}");
                 scanned.Add(new(path, Photos.Contains(Path.GetExtension(path)) ? MediaKind.Photo : MediaKind.Video,
-                    new([], null, null, [new("中繼資料", null, "擷取失敗，需人工確認")], ["中繼資料讀取失敗"])));
+                    new([], null, null, [new("Metadata", null, "Read failed; manual review required")], ["Metadata read failed"])));
             }
         }
-        return PlanBuilder.Build(scanned, outputDirectory, warnings);
+        return PlanBuilder.Build(scanned, outputRoot, warnings);
+    }
+
+    private static bool Same(string a, string b) =>
+        string.Equals(Path.TrimEndingDirectorySeparator(a), Path.TrimEndingDirectorySeparator(b), PathComparison);
+    private static bool IsUnder(string root, string path) =>
+        path.StartsWith(Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar, PathComparison);
+
+    private static void CheckAncestorsForLinks(string path)
+    {
+        for (var current = Path.GetFullPath(path); current is not null; current = Path.GetDirectoryName(current))
+        {
+            if ((Directory.Exists(current) || File.Exists(current)) &&
+                (File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                throw new ArgumentException($"Linked input/output path is not supported: {current}");
+        }
     }
 
     private static void Enumerate(string root, string outputRoot, HashSet<string> paths, List<string> warnings, CancellationToken token)
@@ -53,20 +74,23 @@ public sealed class MediaScanner(IMetadataReader reader)
                 {
                     try
                     {
-                        if (string.Equals(entry, outputRoot, StringComparison.OrdinalIgnoreCase))
-                        { warnings.Add($"略過預定輸出資料夾：{entry}"); continue; }
+                        if (Same(entry, outputRoot) || IsUnder(outputRoot, entry)) continue;
                         var attributes = File.GetAttributes(entry);
-                        if ((attributes & FileAttributes.ReparsePoint) != 0) { warnings.Add($"略過連結：{entry}"); continue; }
+                        if ((attributes & FileAttributes.ReparsePoint) != 0)
+                        {
+                            warnings.Add($"Skipped linked entry: {entry}");
+                            continue;
+                        }
                         if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
                         else if (Photos.Contains(Path.GetExtension(entry)) || Videos.Contains(Path.GetExtension(entry)))
                             paths.Add(Path.GetFullPath(entry));
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                    { warnings.Add($"略過項目：{entry}：{ex.Message}"); }
+                    { warnings.Add($"Scan incomplete: {entry}: {ex.Message}"); }
                 }
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-            { warnings.Add($"無法掃描資料夾：{folder}：{ex.Message}"); }
+            { warnings.Add($"Scan incomplete: {folder}: {ex.Message}"); }
         }
     }
 }

@@ -10,18 +10,18 @@ for (var i = 0; i < args.Length; i++)
 {
     switch (args[i])
     {
-        case "--input" when i + 1 < args.Length: inputs.Add(args[++i]); break;
-        case "--output" when i + 1 < args.Length: output = args[++i]; break;
-        case "--exiftool" when i + 1 < args.Length: exiftool = args[++i]; break;
+        case "--input" when i + 1 < args.Length && !args[i + 1].StartsWith("--"): inputs.Add(args[++i]); break;
+        case "--output" when i + 1 < args.Length && !args[i + 1].StartsWith("--"): output = args[++i]; break;
+        case "--exiftool" when i + 1 < args.Length && !args[i + 1].StartsWith("--"): exiftool = args[++i]; break;
         case "--json": json = true; break;
         default:
-            Console.Error.WriteLine("用法：PhotoTidy.Cli --input <資料夾> [--input <資料夾> ...] --output <預定輸出資料夾> [--exiftool <本機執行檔>] [--json]");
+            Console.Error.WriteLine("Usage: PhotoTidy.Cli --input <directory> [--input <directory> ...] --output <preview-root> [--exiftool <executable>] [--json]");
             return 2;
     }
 }
 if (inputs.Count == 0 || string.IsNullOrWhiteSpace(output))
 {
-    Console.Error.WriteLine("請指定至少一個 --input 和一個 --output；此命令僅預覽，不建立輸出資料夾。");
+    Console.Error.WriteLine("Specify one or more --input directories and an --output preview root.");
     return 2;
 }
 try
@@ -31,19 +31,22 @@ try
         Console.WriteLine(JsonSerializer.Serialize(plan, new JsonSerializerOptions { WriteIndented = true }));
     else
     {
-        Console.WriteLine($"只讀整理計畫：{plan.Items.Count} 個媒體檔案");
+        Console.WriteLine($"Read-only preview: {plan.Items.Count} media files");
         foreach (var item in plan.Items)
         {
-            Console.WriteLine($"\n來源：{item.SourcePath}\n目標：{item.TargetPath}\n分類：{item.Category}；配對：{item.PairStatus}");
-            foreach (var e in item.Evidence) Console.WriteLine($"依據：{e.Field} = {e.Value ?? "(無)"} → {e.Conclusion}");
-            foreach (var warning in item.Warnings) Console.WriteLine($"警告：{warning}");
+            Console.WriteLine($"\nSource: {item.SourcePath}\nTarget: {item.TargetPath}\nCategory: {item.Category}; Pair: {item.PairStatus}; Pair ID: {item.PairId ?? "(none)"}");
+            Console.WriteLine($"Capture time: {item.CaptureTime?.ToString("yyyy-MM-dd HH:mm:ss") ?? "(review)"}");
+            Console.WriteLine($"GPS: {(item.Gps is null ? "(none)" : $"{item.Gps.Latitude}, {item.Gps.Longitude}")}");
+            foreach (var e in item.Evidence) Console.WriteLine($"Evidence: {e.Field} = {e.Value ?? "(none)"} => {e.Conclusion}");
+            foreach (var warning in item.Warnings) Console.WriteLine($"Warning: {warning}");
         }
-        foreach (var warning in plan.ScanWarnings) Console.WriteLine($"掃描警告：{warning}");
+        foreach (var warning in plan.ScanWarnings) Console.WriteLine($"Scan warning: {warning}");
     }
-    return plan.ScanWarnings.Count == 0 && plan.Items.All(x => x.Warnings.Count == 0) ? 0 : 1;
+    return plan.ScanWarnings.Count == 0 && plan.Items.All(x =>
+        x.Category == PlanCategory.Dated && x.Warnings.Count == 0) ? 0 : 1;
 }
 catch (Exception ex)
 {
-    Console.Error.WriteLine($"無法建立預覽：{ex.Message}");
+    Console.Error.WriteLine($"Preview failed: {ex.Message}");
     return 2;
 }
