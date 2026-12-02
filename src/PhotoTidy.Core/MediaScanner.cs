@@ -9,7 +9,8 @@ public sealed class MediaScanner(IMetadataReader reader)
     private static readonly StringComparison PathComparison = StringComparison.OrdinalIgnoreCase;
 
     public async Task<OrganizePlan> PreviewAsync(IEnumerable<string> inputDirectories, string outputDirectory,
-        CancellationToken cancellationToken = default, IProgress<ScanProgress>? progress = null)
+        CancellationToken cancellationToken = default, IProgress<ScanProgress>? progress = null,
+        IReadOnlySet<string>? verifiedTargets = null)
     {
         if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("Output directory is required.");
         var inputs = inputDirectories.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -53,7 +54,7 @@ public sealed class MediaScanner(IMetadataReader reader)
         progress?.Report(new ScanProgress("讀取中繼資料", paths.Count, scanned.Count, null));
         progress?.Report(new ScanProgress("產生整理計畫", paths.Count, scanned.Count, null));
         cancellationToken.ThrowIfCancellationRequested();
-        return PlanBuilder.Build(scanned, outputRoot, warnings, cancellationToken);
+        return PlanBuilder.Build(scanned, outputRoot, warnings, cancellationToken, verifiedTargets);
     }
 
     private static bool Same(string a, string b) =>

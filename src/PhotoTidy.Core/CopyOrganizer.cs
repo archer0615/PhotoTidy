@@ -11,9 +11,21 @@ public sealed record CopyResult(PlanItem Item, CopyOutcome Outcome, string Reaso
 public sealed record CopyProgress(string Stage, int Completed, int Total, long CompletedBytes, string? Path);
 
 /// <summary>Opt-in copy workflow; preview and CLI never invoke this service.</summary>
-public sealed class CopyOrganizer(IMetadataReader reader)
+public interface ICopyEnvironment
+{
+    long AvailableBytes(string destination);
+    Task BeforeCopyChunkAsync(string source, CancellationToken token) => Task.CompletedTask;
+}
+
+public sealed class LocalCopyEnvironment : ICopyEnvironment
+{
+    public long AvailableBytes(string destination) => new DriveInfo(Path.GetPathRoot(destination)!).AvailableFreeSpace;
+}
+
+public sealed class CopyOrganizer(IMetadataReader reader, ICopyEnvironment? environment = null)
 {
     private static readonly StringComparer Paths = StringComparer.OrdinalIgnoreCase;
+    private readonly ICopyEnvironment _environment = environment ?? new LocalCopyEnvironment();
 
     public async Task<CopyPreflight> PreflightAsync(OrganizePlan plan, IEnumerable<string> inputs, string output,
         CancellationToken token = default, IProgress<CopyProgress>? progress = null)
@@ -24,7 +36,18 @@ public sealed class CopyOrganizer(IMetadataReader reader)
         if (roots.Any(r => Same(r, destination) || Under(destination, r)))
             throw new ArgumentException("Output cannot contain a source folder.");
         foreach (var path in roots.Append(destination)) CheckPath(path);
-        var fresh = await new MediaScanner(reader).PreviewAsync(roots, destination, token);
+        // A completed target may be ignored by the planner only after its bytes match
+        // the original preview fingerprint. Any other new occupant changes the plan.
+        var verifiedTargets = new HashSet<string>(Paths);
+        foreach (var item in plan.Items)
+        {
+            token.ThrowIfCancellationRequested();
+            if (item.SourceHash is not null && File.Exists(item.SourcePath) && File.Exists(item.TargetPath) &&
+                new FileInfo(item.TargetPath).Length == new FileInfo(item.SourcePath).Length &&
+                await HashAsync(item.TargetPath, token) == item.SourceHash)
+                verifiedTargets.Add(item.TargetPath);
+        }
+        var fresh = await new MediaScanner(reader).PreviewAsync(roots, destination, token, verifiedTargets: verifiedTargets);
         var errors = fresh.ScanWarnings.Concat(plan.ScanWarnings)
             .Where(w => w.Contains("Scan incomplete", StringComparison.OrdinalIgnoreCase)).Distinct().ToList();
         var oldPaths = plan.Items.Select(x => x.SourcePath).ToHashSet(Paths);
@@ -33,15 +56,6 @@ public sealed class CopyOrganizer(IMetadataReader reader)
         var freshByPath = fresh.Items.ToDictionary(x => x.SourcePath, Paths);
         var checks = new List<CopyCheck>();
         var used = new HashSet<string>(Paths);
-        var eligible = plan.Items.Where(i => i.Category == PlanCategory.Dated && i.Warnings.Count == 0).ToArray();
-        var eligibleBytes = eligible.Sum(i => File.Exists(i.SourcePath) ? new FileInfo(i.SourcePath).Length : 0L);
-        try
-        {
-            var drive = new DriveInfo(Path.GetPathRoot(destination)!);
-            if (drive.AvailableFreeSpace < eligibleBytes) errors.Add($"Insufficient free space: need {eligibleBytes:N0} bytes.");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
-        { errors.Add("Cannot determine free space: " + ex.Message); }
         // Probe the closest existing directory without creating the requested output root.
         try
         {
@@ -68,11 +82,13 @@ public sealed class CopyOrganizer(IMetadataReader reader)
                 if (!freshByPath.TryGetValue(item.SourcePath, out var current) ||
                     current.Category != item.Category || current.PairStatus != item.PairStatus || current.PairId != item.PairId ||
                     current.CaptureTime != item.CaptureTime || current.SourceHash != item.SourceHash ||
-                    current.Warnings.Where(w => !w.StartsWith("Target conflict:")).Except(item.Warnings).Any())
+                    !Paths.Equals(current.TargetPath, item.TargetPath) ||
+                    !current.Warnings.SequenceEqual(item.Warnings))
                     throw new IOException("Source metadata or preview changed; scan again.");
                 if (item.SourceHash is null) throw new IOException("Preview has no content fingerprint; scan again.");
-                if (item.Category != PlanCategory.Dated || item.Warnings.Count != 0 || errors.Count != 0)
-                { disposition = CopyDisposition.Skipped; reason = item.Warnings.FirstOrDefault() ??
+                var blockingWarnings = item.Warnings.Where(w => !w.StartsWith("Target conflict:", StringComparison.Ordinal)).ToArray();
+                if (item.Category != PlanCategory.Dated || blockingWarnings.Length != 0 || errors.Count != 0)
+                { disposition = CopyDisposition.Skipped; reason = blockingWarnings.FirstOrDefault() ??
                     (errors.Count != 0 ? string.Join("; ", errors) : "Date or pair requires review"); }
                 CheckPath(item.SourcePath);
                 CheckPath(item.TargetPath);
@@ -100,7 +116,11 @@ public sealed class CopyOrganizer(IMetadataReader reader)
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
-            { disposition = CopyDisposition.Conflict; reason = ex.Message; }
+            {
+                disposition = CopyDisposition.Conflict; reason = ex.Message;
+                if (reason.Contains("scan again", StringComparison.OrdinalIgnoreCase))
+                    errors.Add($"{item.SourcePath}: {reason}");
+            }
             checks.Add(new(item, disposition, reason, length, hash, written));
         }
         // A confirmed pair is one decision: one unsafe side blocks both sides.
@@ -115,16 +135,37 @@ public sealed class CopyOrganizer(IMetadataReader reader)
                     checks[index] = check with { Disposition = CopyDisposition.Skipped, Reason = "Live Photo counterpart is not eligible." };
             }
         }
-        return new(checks, checks.Where(c => c.Disposition == CopyDisposition.Ready).Sum(c => c.Bytes), errors);
+        var required = checks.Where(c => c.Disposition == CopyDisposition.Ready).Sum(c => c.Bytes);
+        try
+        {
+            var available = _environment.AvailableBytes(destination);
+            if (available < required)
+                errors.Add($"Insufficient free space: need {required:N0} bytes, available {available:N0} bytes; affected: " +
+                    string.Join(", ", checks.Where(c => c.Disposition == CopyDisposition.Ready).Select(c => c.Item.SourcePath)));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException)
+        { errors.Add("Cannot determine free space: " + ex.Message); }
+        return new(checks, required, errors);
     }
 
     public async Task<IReadOnlyList<CopyResult>> CopyAsync(OrganizePlan plan, IEnumerable<string> inputs, string output,
-        CancellationToken token = default, IProgress<CopyProgress>? progress = null)
+        CancellationToken token = default, IProgress<CopyProgress>? progress = null,
+        IReadOnlyCollection<string>? selectedSources = null)
     {
         var preflight = await PreflightAsync(plan, inputs, output, token, progress);
+        var selected = selectedSources is null ? preflight.Items :
+            preflight.Items.Where(c => selectedSources.Contains(c.Item.SourcePath, Paths)).ToArray();
+        if (selectedSources is not null && (selected.Count != selectedSources.Count ||
+            selected.Any(c => c.Item.PairStatus == PairStatus.Confirmed &&
+                preflight.Items.Count(p => p.Item.PairStatus == PairStatus.Confirmed && p.Item.PairId == c.Item.PairId) !=
+                selected.Count(p => p.Item.PairStatus == PairStatus.Confirmed && p.Item.PairId == c.Item.PairId))))
+            throw new ArgumentException("Selection must contain complete Live Photo pairs and known source files.");
+        if (preflight.Errors.Count != 0)
+            return selected.Select(c => new CopyResult(c.Item, CopyOutcome.Conflict,
+                string.Join("; ", preflight.Errors), 0)).ToArray();
         var results = new List<CopyResult>();
         long completedBytes = 0;
-        foreach (var check in preflight.Items)
+        foreach (var check in selected)
         {
             if (token.IsCancellationRequested)
             { results.Add(new(check.Item, CopyOutcome.Cancelled, "Cancelled before copy.", 0)); continue; }
@@ -159,15 +200,23 @@ public sealed class CopyOrganizer(IMetadataReader reader)
                 await using (var source = new FileStream(check.Item.SourcePath, FileMode.Open, FileAccess.Read, FileShare.Read))
                 await using (var target = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1024 * 1024, FileOptions.Asynchronous))
                 {
-                    await source.CopyToAsync(target, 1024 * 1024, token);
+                    var buffer = new byte[1024 * 1024];
+                    int count;
+                    while ((count = await source.ReadAsync(buffer, token)) != 0)
+                    {
+                        await _environment.BeforeCopyChunkAsync(check.Item.SourcePath, token);
+                        await target.WriteAsync(buffer.AsMemory(0, count), token);
+                    }
                     await target.FlushAsync(token);
                 }
-                progress?.Report(new("Verifying", results.Count, preflight.Items.Count, completedBytes, check.Item.SourcePath));
+                progress?.Report(new("Verifying", results.Count, selected.Count, completedBytes, check.Item.SourcePath));
                 if (new FileInfo(temporary).Length != check.Bytes || await HashAsync(temporary, token) != check.SourceHash ||
                     File.GetLastWriteTimeUtc(check.Item.SourcePath) != check.SourceWriteUtc ||
                     await HashAsync(check.Item.SourcePath, token) != check.SourceHash)
                     throw new IOException("Copy verification failed or source changed.");
                 CheckPath(check.Item.TargetPath);
+                CheckPath(parent);
+                token.ThrowIfCancellationRequested();
                 File.Move(temporary, check.Item.TargetPath, overwrite: false);
                 temporary = null;
                 var sourceStable = File.GetLastWriteTimeUtc(check.Item.SourcePath) == check.SourceWriteUtc &&
@@ -186,7 +235,7 @@ public sealed class CopyOrganizer(IMetadataReader reader)
                 {
                     try { File.Delete(temporary); } catch (IOException) { } catch (UnauthorizedAccessException) { }
                 }
-                progress?.Report(new("Copying", results.Count, preflight.Items.Count, completedBytes, check.Item.SourcePath));
+                progress?.Report(new("Copying", results.Count, selected.Count, completedBytes, check.Item.SourcePath));
             }
         }
         // Report pair completion explicitly, even if the first side was committed.

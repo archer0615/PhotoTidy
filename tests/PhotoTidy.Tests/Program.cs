@@ -375,6 +375,54 @@ Run("stale source content and cancellation prevent copies", () =>
     }
     finally { Directory.Delete(root, true); }
 });
+Run("manual step copies only the chosen file", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-manual-" + Guid.NewGuid().ToString("N"));
+    var input = Path.Combine(root, "input");
+    var output = Path.Combine(root, "output");
+    Directory.CreateDirectory(input);
+    File.WriteAllText(Path.Combine(input, "A.jpg"), "first");
+    File.WriteAllText(Path.Combine(input, "B.jpg"), "second");
+    try
+    {
+        var reader = new StubReader();
+        var plan = new MediaScanner(reader).PreviewAsync([input], output).GetAwaiter().GetResult();
+        var copy = new CopyOrganizer(reader);
+        var first = plan.Items[0];
+        var second = plan.Items[1];
+        var step = copy.CopyAsync(plan, [input], output, selectedSources: [first.SourcePath]).GetAwaiter().GetResult();
+        Check(step.Count == 1 && step[0].Outcome == CopyOutcome.Copied &&
+            File.Exists(first.TargetPath) && !File.Exists(second.TargetPath), "one click only one file");
+        var next = copy.CopyAsync(plan, [input], output, selectedSources: [second.SourcePath]).GetAwaiter().GetResult();
+        Check(next.Count == 1 && next[0].Outcome == CopyOutcome.Copied && File.Exists(second.TargetPath), "next click resumes");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("resolved target collision remains eligible for copying", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-collision-copy-" + Guid.NewGuid().ToString("N"));
+    var input = Path.Combine(root, "input");
+    var output = Path.Combine(root, "output");
+    Directory.CreateDirectory(input);
+    var source = Path.Combine(input, "A.jpg");
+    File.WriteAllText(source, "original");
+    try
+    {
+        var reader = new StubReader();
+        var initial = new MediaScanner(reader).PreviewAsync([input], output).GetAwaiter().GetResult();
+        var occupied = initial.Items.Single().TargetPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(occupied)!);
+        File.WriteAllText(occupied, "foreign");
+        var plan = new MediaScanner(reader).PreviewAsync([input], output).GetAwaiter().GetResult();
+        Check(plan.Items.Single().Warnings.Any(w => w.StartsWith("Target conflict:")), "collision documented");
+        var copy = new CopyOrganizer(reader);
+        var check = copy.PreflightAsync(plan, [input], output).GetAwaiter().GetResult();
+        Check(check.Items.Single().Disposition == CopyDisposition.Ready && check.Errors.Count == 0, "resolved name eligible");
+        var result = copy.CopyAsync(plan, [input], output).GetAwaiter().GetResult();
+        Check(result.Single().Outcome == CopyOutcome.Copied && File.ReadAllText(occupied) == "foreign", "existing file untouched");
+    }
+    finally { Directory.Delete(root, true); }
+});
 Run("Live Photo partial target is reported and safely resumed", () =>
 {
     var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-pair-copy-" + Guid.NewGuid().ToString("N"));
@@ -404,6 +452,60 @@ Run("Live Photo partial target is reported and safely resumed", () =>
     }
     finally { Directory.Delete(root, true); }
 });
+Run("destination drift and source collection invalidate preview", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-drift-" + Guid.NewGuid().ToString("N"));
+    var input = Path.Combine(root, "input"); var output = Path.Combine(root, "output");
+    Directory.CreateDirectory(input);
+    var source = Path.Combine(input, "A.jpg"); File.WriteAllText(source, "original");
+    try
+    {
+        var reader = new StubReader(); var scanner = new MediaScanner(reader); var copy = new CopyOrganizer(reader);
+        var plan = scanner.PreviewAsync([input], output).GetAwaiter().GetResult();
+        var target = plan.Items[0].TargetPath;
+        Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+        File.WriteAllText(target, "foreign");
+        Check(copy.PreflightAsync(plan, [input], output).GetAwaiter().GetResult().Items[0].Disposition == CopyDisposition.Conflict, "new occupant invalidates path");
+        File.Delete(target);
+        File.WriteAllText(Path.Combine(input, "B.jpg"), "new source");
+        Check(copy.PreflightAsync(plan, [input], output).GetAwaiter().GetResult().Errors.Any(e => e.Contains("collection changed")), "source collection changed");
+        File.Delete(Path.Combine(input, "B.jpg"));
+        File.Copy(source, target);
+        Check(copy.PreflightAsync(plan, [input], output).GetAwaiter().GetResult().Items[0].Disposition == CopyDisposition.AlreadyVerified, "matching completed target accepted");
+        File.WriteAllText(target, "altered");
+        Check(copy.PreflightAsync(plan, [input], output).GetAwaiter().GetResult().Items[0].Disposition == CopyDisposition.Conflict, "changed target rejected");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("space accounts only missing pair side and blocks insufficient copy", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-space-" + Guid.NewGuid().ToString("N"));
+    var input = Path.Combine(root, "input"); var output = Path.Combine(root, "output");
+    Directory.CreateDirectory(input);
+    File.WriteAllText(Path.Combine(input, "P.HEIC"), "photo");
+    File.WriteAllText(Path.Combine(input, "V.MOV"), "video-more-bytes");
+    var reader = new CallbackReader((_, _) => Task.FromResult(new MediaMetadata(
+        [new("ExifIFD:DateTimeOriginal", "2026:11:20 12:00:00", new DateTime(2026, 11, 20, 12, 0, 0), null, 0)], null, "pair", [], [])));
+    try
+    {
+        var plan = new MediaScanner(reader).PreviewAsync([input], output).GetAwaiter().GetResult();
+        var first = plan.Items[0]; Directory.CreateDirectory(Path.GetDirectoryName(first.TargetPath)!);
+        File.Copy(first.SourcePath, first.TargetPath);
+        var missing = plan.Items[1]; var needed = new FileInfo(missing.SourcePath).Length;
+        var enough = new CopyOrganizer(reader, new FixedSpace(needed));
+        var check = enough.PreflightAsync(plan, [input], output).GetAwaiter().GetResult();
+        Check(check.RequiredBytes == needed && check.Errors.Count == 0, "only missing side requires space");
+        var shortSpace = new CopyOrganizer(reader, new FixedSpace(needed - 1));
+        var blocked = shortSpace.CopyAsync(plan, [input], output).GetAwaiter().GetResult();
+        Check(blocked.All(x => x.Outcome == CopyOutcome.Conflict) && !File.Exists(missing.TargetPath) && File.Exists(first.TargetPath), "no writes when insufficient");
+        using var cancel = new CancellationTokenSource();
+        var controlled = new CopyOrganizer(reader, new FixedSpace(needed, () => cancel.Cancel()));
+        var cancelled = controlled.CopyAsync(plan, [input], output, cancel.Token).GetAwaiter().GetResult();
+        Check(cancelled.Any(x => x.Outcome == CopyOutcome.Cancelled) && !File.Exists(missing.TargetPath) &&
+            !Directory.EnumerateFiles(output, "*.partial", SearchOption.AllDirectories).Any(), "stream cancellation cleans own partial");
+    }
+    finally { Directory.Delete(root, true); }
+});
 Console.WriteLine($"{passed} passed, {skipped} skipped");
 
 sealed class CallbackReader(Func<string, CancellationToken, Task<MediaMetadata>> read) : IMetadataReader
@@ -417,6 +519,13 @@ sealed class InlineProgress(Action<ScanProgress> report) : IProgress<ScanProgres
 }
 
 sealed class SkipTestException(string message, Exception inner) : Exception(message, inner);
+
+sealed class FixedSpace(long available, Action? beforeChunk = null) : ICopyEnvironment
+{
+    public long AvailableBytes(string destination) => available;
+    public Task BeforeCopyChunkAsync(string source, CancellationToken token)
+    { beforeChunk?.Invoke(); token.ThrowIfCancellationRequested(); return Task.CompletedTask; }
+}
 
 sealed class StubReader : IMetadataReader
 {

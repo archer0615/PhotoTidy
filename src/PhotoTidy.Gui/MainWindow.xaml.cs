@@ -15,6 +15,8 @@ public sealed partial class MainWindow : Window
     private OrganizePlan? _plan;
     private CopyPreflight? _copyCheck;
     private IReadOnlyList<CopyResult>? _copyResults;
+    private List<PlanItem[]> _copySteps = [];
+    private int _copyStep;
     private CancellationTokenSource? _cancel;
     private string? _resultSignature;
     private int _generation;
@@ -121,6 +123,8 @@ public sealed partial class MainWindow : Window
         _plan = null;
         _copyCheck = null;
         _copyResults = null;
+        _copySteps = [];
+        _copyStep = 0;
         _rows.Clear();
         _filtered = [];
         _resultSignature = null;
@@ -169,6 +173,9 @@ public sealed partial class MainWindow : Window
     private void ShowResults(OrganizePlan plan)
     {
         CopyButton.IsEnabled = false;
+        _copySteps = [];
+        _copyStep = 0;
+        _copyResults = null;
         CopyStatus.Text = "請先執行複製預檢。";
         var items = plan.Items;
         var incomplete = plan.ScanWarnings.Where(w => w.Contains("Scan incomplete", StringComparison.OrdinalIgnoreCase)).ToArray();
@@ -286,8 +293,22 @@ public sealed partial class MainWindow : Window
             _copyCheck = await Task.Run(() => new CopyOrganizer(new ExifToolReader(ExifBox.Text.Trim()))
                 .PreflightAsync(plan, _sources.ToArray(), OutputBox.Text, _cancel.Token, progress));
             var c = _copyCheck;
-            CopyStatus.Text = $"可複製 {c.Items.Count(x => x.Disposition == CopyDisposition.Ready):N0}；待確認略過 {c.Items.Count(x => x.Disposition == CopyDisposition.Skipped):N0}；衝突 {c.Items.Count(x => x.Disposition == CopyDisposition.Conflict):N0}；所需空間 {c.RequiredBytes:N0} 位元組。";
-            CopyButton.IsEnabled = c.Items.Any(x => x.Disposition == CopyDisposition.Ready) && c.Errors.Count == 0;
+            var blocked = c.Items.Where(x => x.Disposition is CopyDisposition.Skipped or CopyDisposition.Conflict).ToArray();
+            IncompleteLabel.Text = (plan.ScanWarnings.Count == 0 ? "" : "掃描警告：\n" + string.Join("\n", plan.ScanWarnings) + "\n") +
+                (c.Errors.Count == 0 ? "" : "預檢錯誤：\n" + string.Join("\n", c.Errors) + "\n") +
+                (blocked.Length == 0 ? "" : $"預檢略過／衝突 {blocked.Length} 筆：\n" +
+                    string.Join("\n", blocked.Take(30).Select(x => $"{Path.GetFileName(x.Item.SourcePath)}：{x.Reason}")) +
+                    (blocked.Length > 30 ? "\n其餘請點選檔案查看原因。" : ""));
+            CopyStatus.Text = $"目的地 {OutputBox.Text}；可複製 {c.Items.Count(x => x.Disposition == CopyDisposition.Ready):N0}；已驗證 {c.Items.Count(x => x.Disposition == CopyDisposition.AlreadyVerified):N0}；略過 {c.Items.Count(x => x.Disposition == CopyDisposition.Skipped):N0}；衝突 {c.Items.Count(x => x.Disposition == CopyDisposition.Conflict):N0}；預估新增 {c.RequiredBytes:N0} 位元組。{string.Join("；", c.Errors)}";
+            _copySteps = c.Items.GroupBy(x => x.Item.PairStatus == PairStatus.Confirmed
+                    ? "pair:" + x.Item.PairId : "file:" + x.Item.SourcePath)
+                .Where(g => g.Any(x => x.Disposition == CopyDisposition.Ready))
+                .Select(g => g.Select(x => x.Item).ToArray()).ToList();
+            _copyStep = 0;
+            _copyResults = null;
+            CopyButton.IsEnabled = _copySteps.Count > 0 && c.Errors.Count == 0;
+            CopyButton.Content = "處理下一筆";
+            if (CopyButton.IsEnabled) CopyStatus.Text += $" 下一筆：{string.Join(" + ", _copySteps[0].Select(x => Path.GetFileName(x.SourcePath)))}。";
         }
         catch (OperationCanceledException) { CopyStatus.Text = "預檢已取消。"; }
         catch (Exception ex) { CopyStatus.Text = "預檢失敗：" + ex.Message; }
@@ -302,16 +323,31 @@ public sealed partial class MainWindow : Window
         PreflightButton.IsEnabled = false;
         _cancel = new CancellationTokenSource();
         var plan = _plan;
-        var progress = new Progress<CopyProgress>(p => CopyStatus.Text = $"{p.Stage} {p.Completed:N0}/{p.Total:N0}；已完成 {p.CompletedBytes:N0} 位元組");
+        var step = _copySteps[_copyStep];
+        var progress = new Progress<CopyProgress>(p => CopyStatus.Text = $"第 {_copyStep + 1}/{_copySteps.Count} 筆：{p.Stage}；{Path.GetFileName(p.Path)}");
         try
         {
-            _copyResults = await Task.Run(() => new CopyOrganizer(new ExifToolReader(ExifBox.Text.Trim()))
-                .CopyAsync(plan, _sources.ToArray(), OutputBox.Text, _cancel.Token, progress));
-            CopyStatus.Text = $"成功 {_copyResults.Count(x => x.Outcome is CopyOutcome.Copied or CopyOutcome.AlreadyVerified):N0}；略過 {_copyResults.Count(x => x.Outcome == CopyOutcome.Skipped):N0}；失敗或衝突 {_copyResults.Count(x => x.Outcome is CopyOutcome.Failed or CopyOutcome.Conflict):N0}。點選檔案查看原因；可重新預檢後安全重試。";
+            var batch = await Task.Run(() => new CopyOrganizer(new ExifToolReader(ExifBox.Text.Trim()))
+                .CopyAsync(plan, _sources.ToArray(), OutputBox.Text, _cancel.Token, progress,
+                    step.Select(x => x.SourcePath).ToArray()));
+            _copyResults = (_copyResults ?? []).Concat(batch).ToArray();
+            _copyStep++;
+            CopyStatus.Text = $"第 {_copyStep}/{_copySteps.Count} 筆：" +
+                string.Join("；", batch.Select(x => $"{Path.GetFileName(x.Item.SourcePath)} {x.Outcome}：{x.Reason}"));
+            if (batch.Any(x => x.Outcome is CopyOutcome.Conflict or CopyOutcome.Failed or CopyOutcome.Cancelled))
+            {
+                _copyCheck = null;
+                CopyStatus.Text += " 請檢查原因並重新預檢後再繼續。";
+            }
+            else if (_copyStep < _copySteps.Count)
+                CopyStatus.Text += $" 下一筆：{string.Join(" + ", _copySteps[_copyStep].Select(x => Path.GetFileName(x.SourcePath)))}。";
+            else CopyStatus.Text += " 全部處理完畢。";
+            CopyButton.IsEnabled = _copyCheck is not null && _copyStep < _copySteps.Count;
+            ResultsList_SelectionChanged(ResultsList, null!);
         }
-        catch (OperationCanceledException) { CopyStatus.Text = "已取消；可重新預檢後重試。"; }
-        catch (Exception ex) { CopyStatus.Text = "複製失敗：" + ex.Message; }
-        finally { _copyCheck = null; _cancel?.Dispose(); _cancel = null; PreflightButton.IsEnabled = true; }
+        catch (OperationCanceledException) { _copyCheck = null; CopyStatus.Text = "已取消；可重新預檢後重試。"; }
+        catch (Exception ex) { _copyCheck = null; CopyStatus.Text = "複製失敗：" + ex.Message; }
+        finally { _cancel?.Dispose(); _cancel = null; PreflightButton.IsEnabled = true; }
     }
 }
 

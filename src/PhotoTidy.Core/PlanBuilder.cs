@@ -3,7 +3,7 @@ namespace PhotoTidy.Core;
 public static class PlanBuilder
 {
     public static OrganizePlan Build(IEnumerable<ScannedMedia> media, string outputDirectory, IReadOnlyList<string>? scanWarnings = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, IReadOnlySet<string>? verifiedTargets = null)
     {
         if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("Output directory is required.");
         var root = Path.GetFullPath(outputDirectory);
@@ -117,7 +117,8 @@ public static class PlanBuilder
             {
                 var suffix = n == 1 ? "" : $"__{n}";
                 var targets = candidates.Select(c => Path.Combine(c.folder, c.basename + suffix + c.extension)).ToArray();
-                var collisions = targets.Where(t => sources.Contains(t) || reserved.Contains(t) || File.Exists(t) || Directory.Exists(t)).ToArray();
+                var collisions = targets.Where(t => sources.Contains(t) || reserved.Contains(t) ||
+                    (File.Exists(t) && verifiedTargets?.Contains(t) != true) || Directory.Exists(t)).ToArray();
                 if (collisions.Length == 0 && targets.Distinct(StringComparer.OrdinalIgnoreCase).Count() == targets.Length)
                 {
                     for (var i = 0; i < candidates.Length; i++)
