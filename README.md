@@ -1,5 +1,29 @@
 # PhotoTidy
 
+## Windows 圖形介面（第一版）
+
+GUI 可加入多個來源、選擇預定整理位置，再按「產生整理預覽」。掃描時可以取消；結果可搜尋來源／目標路徑、篩選待確認與警告、依路徑或拍攝時間排序，點選項目查看時間證據、原始標籤和警告。它只讀取來源與既有目的地，並不建立預定輸出資料夾，也不複製或修改媒體。返回設定後，舊預覽不代表目前檔案狀態；重新掃描會清除舊結果。
+
+需要 Windows 10 19041 或更新版本、.NET 10 SDK（建置）、ExifTool 的 Windows `exiftool.exe`。GUI 先尋找程式旁或 PATH 中的 `exiftool.exe`；找不到時使用畫面上的選擇按鈕。空來源不會啟動 ExifTool。一般使用者只需選來源及預定整理位置；若資料夾尚不存在，可在檔案總管建立父資料夾後，於欄位輸入預定子資料夾路徑。
+
+```powershell
+dotnet restore src/PhotoTidy.Gui/PhotoTidy.Gui.csproj --source https://api.nuget.org/v3/index.json -p:Platform=x64
+dotnet build src/PhotoTidy.Gui/PhotoTidy.Gui.csproj -p:Platform=x64 --no-restore
+dotnet publish src/PhotoTidy.Gui/PhotoTidy.Gui.csproj -c Release -p:Platform=x64 -r win-x64 --self-contained true -p:WindowsAppSDKSelfContained=true -o .\publish\PhotoTidy
+```
+
+發佈後複製**整個** `publish\PhotoTidy` 資料夾，在 Windows 檔案總管雙擊其中的 `PhotoTidy.Gui.exe`。這是未封裝的資料夾式部署；自足發佈包含 .NET runtime，`WindowsAppSDKSelfContained` 將 Windows App SDK runtime 放在輸出資料夾，無須另外安裝這兩者。ExifTool 不隨專案發佈，請自行提供 `exiftool.exe`（或合法的完整 ExifTool 發行檔組），將其放在程式旁、PATH，或在畫面選取。發佈資料夾不是單一 EXE。Windows App SDK 官方[未封裝發佈文件](https://learn.microsoft.com/windows/apps/package-and-deploy/unpackage-winui-app)與[自足部署文件](https://learn.microsoft.com/windows/apps/package-and-deploy/self-contained-deploy/deploy-self-contained-apps)說明這兩種相依性。
+
+大量檔案重複量測：在本機準備約 10,000、50,000、100,000 個受支援的測試檔，分別記錄 Windows 工作管理員的 PhotoTidy 與 ExifTool 私用工作集峰值、按取消至回到設定的秒數、掃描時拖動視窗及搜尋／排序時的反應時間；每種規模重啟程式三次，記錄檔案類型、磁碟、ExifTool 版本、Windows 版本與是否有既有目標。清單不載入縮圖，WinUI ListView 虛擬化視覺項目；Core 仍將計畫與中繼資料全部保留於記憶體，搜尋結果另保留輕量參照列。大規模量測尚須在有測試檔與套件的 Windows 主機進行。
+
+## Preview safety notes
+
+For a quick Windows launch, double-click `Preview.bat` and enter one source folder, the planned output folder, and optionally the ExifTool executable path. Alternatively run `Preview.bat "D:\iPhone" "D:\Organized" "C:\Tools\exiftool.exe"` from a command prompt. The batch file keeps the console open when launched interactively. Use the CLI directly for multiple `--input` folders or `--json` output.
+
+The preview checks every target's parent directory, including the output root. If any required directory is occupied by a file, preview fails with exit code 2; changing the filename suffix cannot resolve this conflict. A confirmed unique ContentIdentifier photo/video pair remains confirmed when a third same-basename file has no identifier. A contradictory identifier on an opposite-kind same-basename file sends the pair to review.
+
+An empty source can produce an empty preview; it does not validate whether ExifTool is installed. ExifTool JSON parser fixtures do not establish the tags emitted by real iPhone files transferred over Wi-Fi. Verify real HEIC/HEIF and MOV samples before relying on those fields for a future copy workflow.
+
 Windows 本機照片與影片整理計畫的唯讀原型。Core 不依賴 UI、資料庫或雲端服務。CLI 只讀取來源與既有目標路徑，輸出預覽；不建立輸出資料夾，也不複製、搬移、刪除、改名或覆蓋媒體檔。
 
 ## 執行

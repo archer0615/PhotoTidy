@@ -7,7 +7,7 @@ public sealed class MediaScanner(IMetadataReader reader)
     private static readonly StringComparison PathComparison = StringComparison.OrdinalIgnoreCase;
 
     public async Task<OrganizePlan> PreviewAsync(IEnumerable<string> inputDirectories, string outputDirectory,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, IProgress<ScanProgress>? progress = null)
     {
         if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("Output directory is required.");
         var inputs = inputDirectories.Select(Path.GetFullPath).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -19,15 +19,18 @@ public sealed class MediaScanner(IMetadataReader reader)
         }
         var outputRoot = Path.GetFullPath(outputDirectory);
         CheckAncestorsForLinks(outputRoot);
+        for (var parent = outputRoot; parent is not null; parent = Path.GetDirectoryName(parent))
+            if (File.Exists(parent)) throw new IOException($"Output directory path is occupied by a file: {parent}");
         if (inputs.Any(input => Same(input, outputRoot)))
             throw new ArgumentException("Output directory must differ from input directory.");
         var warnings = new List<string>();
         var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var input in inputs) Enumerate(input, outputRoot, paths, warnings, cancellationToken);
+        foreach (var input in inputs) Enumerate(input, outputRoot, paths, warnings, cancellationToken, progress);
         var scanned = new List<ScannedMedia>();
         foreach (var path in paths.OrderBy(x => x, StringComparer.OrdinalIgnoreCase))
         {
             cancellationToken.ThrowIfCancellationRequested();
+            if (scanned.Count % 25 == 0) progress?.Report(new ScanProgress("讀取中繼資料", paths.Count, scanned.Count, path));
             try
             {
                 var kind = Photos.Contains(Path.GetExtension(path)) ? MediaKind.Photo : MediaKind.Video;
@@ -42,6 +45,8 @@ public sealed class MediaScanner(IMetadataReader reader)
                     new([], null, null, [new("Metadata", null, "Read failed; manual review required")], ["Metadata read failed"])));
             }
         }
+        progress?.Report(new ScanProgress("讀取中繼資料", paths.Count, scanned.Count, null));
+        progress?.Report(new ScanProgress("產生整理計畫", paths.Count, scanned.Count, null));
         return PlanBuilder.Build(scanned, outputRoot, warnings);
     }
 
@@ -60,7 +65,7 @@ public sealed class MediaScanner(IMetadataReader reader)
         }
     }
 
-    private static void Enumerate(string root, string outputRoot, HashSet<string> paths, List<string> warnings, CancellationToken token)
+    private static void Enumerate(string root, string outputRoot, HashSet<string> paths, List<string> warnings, CancellationToken token, IProgress<ScanProgress>? progress)
     {
         var pending = new Stack<string>();
         pending.Push(root);
@@ -83,7 +88,10 @@ public sealed class MediaScanner(IMetadataReader reader)
                         }
                         if ((attributes & FileAttributes.Directory) != 0) pending.Push(entry);
                         else if (Photos.Contains(Path.GetExtension(entry)) || Videos.Contains(Path.GetExtension(entry)))
+                        {
                             paths.Add(Path.GetFullPath(entry));
+                            if (paths.Count % 100 == 0) progress?.Report(new ScanProgress("掃描資料夾", paths.Count, 0, entry));
+                        }
                     }
                     catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                     { warnings.Add($"Scan incomplete: {entry}: {ex.Message}"); }
@@ -92,5 +100,6 @@ public sealed class MediaScanner(IMetadataReader reader)
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { warnings.Add($"Scan incomplete: {folder}: {ex.Message}"); }
         }
+        progress?.Report(new ScanProgress("掃描資料夾", paths.Count, 0, null));
     }
 }

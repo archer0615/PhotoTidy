@@ -56,8 +56,16 @@ public static class PlanBuilder
         {
             var members = group.ToArray();
             if (!members.Any(x => x.Media.Kind == MediaKind.Photo) || !members.Any(x => x.Media.Kind == MediaKind.Video)) continue;
-            if (members.Length == 2 && members.All(x => x.PairStatus == PairStatus.Confirmed) && members[0].PairId == members[1].PairId) continue;
-            foreach (var member in members) Review(member, $"Same basename in source directory: {group.Key.Name}; identifier missing, ambiguous or contradictory");
+            var confirmed = members.Where(x => x.PairStatus == PairStatus.Confirmed).ToArray();
+            var contradictory = confirmed.Any(x => members.Any(y => y != x &&
+                y.Media.Kind != x.Media.Kind && y.Media.Metadata.ContentIdentifier is { } id && id != x.PairId));
+            if (contradictory)
+            {
+                foreach (var member in contexts.Where(x => confirmed.Any(c => c.PairId == x.PairId && x.PairStatus == PairStatus.Confirmed)))
+                    Review(member, $"Contradictory identifier for basename: {group.Key.Name}");
+            }
+            foreach (var member in members.Where(x => x.PairStatus != PairStatus.Confirmed))
+                Review(member, $"Same basename in source directory: {group.Key.Name}; identifier missing, ambiguous or contradictory");
         }
         foreach (var group in contexts.Where(x => x.Media.Metadata.ContentIdentifier is not null)
                      .GroupBy(x => x.Media.Metadata.ContentIdentifier!, StringComparer.Ordinal))
@@ -93,6 +101,10 @@ public static class PlanBuilder
                 var basename = category == PlanCategory.Dated ? $"{targetTime:yyyyMMdd_HHmmss}_{stem}" : stem;
                 return (member, time, category, folder, basename, extension: Path.GetExtension(member.Media.SourcePath));
             }).ToArray();
+            foreach (var folder in candidates.Select(c => c.folder).Distinct(StringComparer.OrdinalIgnoreCase))
+                for (var ancestor = folder; ancestor is not null; ancestor = Path.GetDirectoryName(ancestor))
+                    if (File.Exists(ancestor) || sources.Contains(ancestor))
+                        throw new IOException($"Target directory path is occupied by a file: {ancestor}");
             var n = 1;
             while (true)
             {

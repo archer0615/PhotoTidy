@@ -124,6 +124,37 @@ Run("single-side collision suffixes complete pair", () =>
     }
     finally { Directory.Delete(output, true); }
 });
+Run("target parent and output root occupied by files", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-blocked-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    try
+    {
+        foreach (var blocked in new[] { Path.Combine(root, "2026"), Path.Combine(root, "occupied") })
+        {
+            File.WriteAllText(blocked, "keep");
+            var destination = blocked.EndsWith("occupied") ? blocked : root;
+            var failed = false;
+            try { PlanBuilder.Build([Media("A.jpg", MediaKind.Photo, null, At())], destination); }
+            catch (IOException ex) { failed = ex.Message.Contains(blocked); }
+            Check(failed && File.ReadAllText(blocked) == "keep", "blocked folder must fail without retry");
+        }
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("third same-name photo does not revoke unique ID pair", () =>
+{
+    var plan = PlanBuilder.Build([Media("IMG_1.HEIC", MediaKind.Photo, "one", At()),
+        Media("IMG_1.MOV", MediaKind.Video, "one", At()), Media("IMG_1.JPG", MediaKind.Photo, null, At())], output);
+    Check(plan.Items.Count(x => x.PairStatus == PairStatus.Confirmed) == 2 &&
+        plan.Items.Single(x => x.SourcePath.EndsWith(".JPG")).PairStatus == PairStatus.NeedsReview, "third file hint");
+    var contradiction = PlanBuilder.Build([Media("IMG_1.HEIC", MediaKind.Photo, "one", At()),
+        Media("IMG_1.MOV", MediaKind.Video, "one", At()), Media("IMG_1.JPG", MediaKind.Photo, "two", At())], output);
+    Check(contradiction.Items.All(x => x.PairStatus == PairStatus.NeedsReview), "contradiction propagates");
+    var missingVideo = PlanBuilder.Build([Media("IMG_2.HEIC", MediaKind.Photo, "known", At()),
+        Media("IMG_2.MOV", MediaKind.Video, null, At())], output);
+    Check(missingVideo.Items.All(x => x.PairStatus == PairStatus.NeedsReview), "one-sided identifier");
+});
 Run("multiple overlapping inputs skip output and preserve media", () =>
 {
     var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-scan-" + Guid.NewGuid().ToString("N"));
@@ -184,7 +215,51 @@ Run("ExifTool unavailable aborts whole preview", () =>
     }
     finally { Directory.Delete(root, true); }
 });
+Run("empty input rejects occupied output root", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-empty-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    var occupied = Path.Combine(root, "output");
+    File.WriteAllText(occupied, "keep");
+    try
+    {
+        var failed = false;
+        try { new MediaScanner(new StubReader()).PreviewAsync([root], occupied).GetAwaiter().GetResult(); }
+        catch (IOException) { failed = true; }
+        Check(failed && File.ReadAllText(occupied) == "keep", "occupied root");
+        var plan = new MediaScanner(new StubReader()).PreviewAsync([root], Path.Combine(root, "new-output")).GetAwaiter().GetResult();
+        Check(plan.Items.Count == 0 && !Directory.Exists(Path.Combine(root, "new-output")), "empty preview");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("optional progress reports and cancellation discard preview", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-progress-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    File.WriteAllText(Path.Combine(root, "A.jpg"), "a");
+    try
+    {
+        var reports = new List<ScanProgress>();
+        var progress = new InlineProgress(reports.Add);
+        var scanner = new MediaScanner(new StubReader());
+        var output = root + "-output";
+        var plan = scanner.PreviewAsync([root], output, progress: progress).GetAwaiter().GetResult();
+        Check(plan.Items.Count == 1 && reports.Any(x => x.MetadataReadCount == 1) && !Directory.Exists(output), "progress and read-only");
+        using var cancel = new CancellationTokenSource();
+        cancel.Cancel();
+        var cancelled = false;
+        try { scanner.PreviewAsync([root], output, cancel.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Check(cancelled, "cancelled scan must not produce a plan");
+    }
+    finally { Directory.Delete(root, true); }
+});
 Console.WriteLine($"{passed} passed, {skipped} skipped");
+
+sealed class InlineProgress(Action<ScanProgress> report) : IProgress<ScanProgress>
+{
+    public void Report(ScanProgress value) => report(value);
+}
 
 sealed class SkipTestException(string message, Exception inner) : Exception(message, inner);
 

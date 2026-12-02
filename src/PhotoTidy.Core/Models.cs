@@ -25,6 +25,7 @@ public sealed record PlanItem(
     IReadOnlyList<Evidence> Evidence,
     IReadOnlyList<string> Warnings);
 public sealed record OrganizePlan(IReadOnlyList<PlanItem> Items, IReadOnlyList<string> ScanWarnings);
+public sealed record ScanProgress(string Stage, int DiscoveredCount, int MetadataReadCount, string? CurrentPath);
 
 public interface IMetadataReader
 {
