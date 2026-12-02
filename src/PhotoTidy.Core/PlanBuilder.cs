@@ -2,12 +2,15 @@ namespace PhotoTidy.Core;
 
 public static class PlanBuilder
 {
-    public static OrganizePlan Build(IEnumerable<ScannedMedia> media, string outputDirectory, IReadOnlyList<string>? scanWarnings = null)
+    public static OrganizePlan Build(IEnumerable<ScannedMedia> media, string outputDirectory, IReadOnlyList<string>? scanWarnings = null,
+        CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(outputDirectory)) throw new ArgumentException("Output directory is required.");
         var root = Path.GetFullPath(outputDirectory);
         var contexts = media.OrderBy(x => x.SourcePath, StringComparer.OrdinalIgnoreCase)
             .Select(x => new Context(x, CaptureTimeSelector.Select(x.Metadata))).ToArray();
+        cancellationToken.ThrowIfCancellationRequested();
+        var confirmedById = new Dictionary<string, Context[]>(StringComparer.Ordinal);
         var sources = contexts.Select(x => Path.GetFullPath(x.Media.SourcePath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (var context in contexts.Where(x => x.Media.Metadata.Warnings.Contains("Conflicting ContentIdentifier tags")))
             Review(context, "Conflicting ContentIdentifier tags in one file");
@@ -48,6 +51,7 @@ public static class PlanBuilder
                     member.Warnings.Remove("Capture time needs review");
                 }
             }
+            confirmedById[group.Key] = members;
         }
         // Names are hints only within a single source directory. A mismatched ID or
         // a missing ID makes both sides of the apparent pair require review.
@@ -61,8 +65,10 @@ public static class PlanBuilder
                 y.Media.Kind != x.Media.Kind && y.Media.Metadata.ContentIdentifier is { } id && id != x.PairId));
             if (contradictory)
             {
-                foreach (var member in contexts.Where(x => confirmed.Any(c => c.PairId == x.PairId && x.PairStatus == PairStatus.Confirmed)))
-                    Review(member, $"Contradictory identifier for basename: {group.Key.Name}");
+                foreach (var id in confirmed.Select(x => x.PairId).Where(x => x is not null).Distinct(StringComparer.Ordinal))
+                    if (confirmedById.TryGetValue(id!, out var pair))
+                        foreach (var member in pair.Where(x => x.PairStatus == PairStatus.Confirmed))
+                            Review(member, $"Contradictory identifier for basename: {group.Key.Name}");
             }
             foreach (var member in members.Where(x => x.PairStatus != PairStatus.Confirmed))
                 Review(member, $"Same basename in source directory: {group.Key.Name}; identifier missing, ambiguous or contradictory");
@@ -76,9 +82,10 @@ public static class PlanBuilder
         var items = new List<PlanItem>();
         foreach (var context in contexts)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (context.Target is not null) continue;
             var pair = context.PairStatus == PairStatus.Confirmed
-                ? contexts.Where(x => x.PairStatus == PairStatus.Confirmed && x.PairId == context.PairId).ToArray()
+                ? confirmedById[context.PairId!]
                 : new[] { context };
             var namingSource = pair.Length == 2 ? pair.Single(x => x.Media.Kind == MediaKind.Photo) : context;
             var stem = Path.GetFileNameWithoutExtension(namingSource.Media.SourcePath);
@@ -120,7 +127,7 @@ public static class PlanBuilder
                         reserved.Add(targets[i]);
                         c.member.Evidence.Add(new("Target suffix", suffix, n == 1 ? "No conflict" : "Shared group suffix after target conflict"));
                         items.Add(new(c.member.Media.SourcePath, targets[i], c.category, c.member.PairStatus, c.member.PairId,
-                            c.time, c.member.Media.Metadata.Gps, c.member.Evidence, c.member.Warnings.Distinct().ToArray()));
+                            c.time, c.member.Media.Metadata.Gps, c.member.Evidence, c.member.Warnings.Distinct().ToArray(), c.member.Media.SourceHash));
                     }
                     break;
                 }

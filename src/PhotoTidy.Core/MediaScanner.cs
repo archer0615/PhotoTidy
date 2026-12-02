@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+
 namespace PhotoTidy.Core;
 
 public sealed class MediaScanner(IMetadataReader reader)
@@ -34,7 +36,10 @@ public sealed class MediaScanner(IMetadataReader reader)
             try
             {
                 var kind = Photos.Contains(Path.GetExtension(path)) ? MediaKind.Photo : MediaKind.Video;
-                scanned.Add(new(path, kind, await reader.ReadAsync(path, cancellationToken)));
+                var metadata = await reader.ReadAsync(path, cancellationToken);
+                await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1024 * 1024, FileOptions.Asynchronous);
+                var hash = Convert.ToHexString(await SHA256.HashDataAsync(stream, cancellationToken));
+                scanned.Add(new(path, kind, metadata, hash));
             }
             catch (OperationCanceledException) { throw; }
             catch (ExifToolUnavailableException) { throw; }
@@ -47,7 +52,8 @@ public sealed class MediaScanner(IMetadataReader reader)
         }
         progress?.Report(new ScanProgress("讀取中繼資料", paths.Count, scanned.Count, null));
         progress?.Report(new ScanProgress("產生整理計畫", paths.Count, scanned.Count, null));
-        return PlanBuilder.Build(scanned, outputRoot, warnings);
+        cancellationToken.ThrowIfCancellationRequested();
+        return PlanBuilder.Build(scanned, outputRoot, warnings, cancellationToken);
     }
 
     private static bool Same(string a, string b) =>
@@ -77,6 +83,7 @@ public sealed class MediaScanner(IMetadataReader reader)
             {
                 foreach (var entry in Directory.EnumerateFileSystemEntries(folder))
                 {
+                    token.ThrowIfCancellationRequested();
                     try
                     {
                         if (Same(entry, outputRoot) || IsUnder(outputRoot, entry)) continue;

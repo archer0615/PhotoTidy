@@ -1,5 +1,11 @@
 # PhotoTidy
 
+## Opt-in copy workflow (GUI)
+
+Scan a source and select an output folder, then run **複製預檢** and **複製已確認檔案**. The preview, CLI, JSON mode and `Preview.bat` remain read-only. Copy preflight rescans metadata and compares SHA-256 fingerprints recorded during the preview; this increases scan I/O, particularly for large video collections. The copy service accepts only dated items without unresolved warnings, and treats a confirmed Live Photo pair as one eligibility decision. It checks existing targets by content and never overwrites them. New copies use exclusive temporary files on the target volume, SHA-256 validation, and a no-overwrite final move. A retry verifies any completed side before copying the missing side. Source files are never written by this workflow.
+
+The GUI reports per-file preflight and copy outcomes in the detail pane. If a process is forcibly terminated, a `.phototidy-*.partial` file may remain in the destination; investigate it before manual removal. Real iPhone file metadata and 10,000/50,000/100,000 item performance have not yet been measured. Use actual transferred originals to verify HEIC/MOV time-zone, GPS and ContentIdentifier behavior. The copy workflow has no CLI write command.
+
 ## Windows 圖形介面（第一版）
 
 GUI 可加入多個來源、選擇預定整理位置，再按「產生整理預覽」。掃描時可以取消；結果可搜尋來源／目標路徑、篩選待確認與警告、依路徑或拍攝時間排序，點選項目查看時間證據、原始標籤和警告。它只讀取來源與既有目的地，並不建立預定輸出資料夾，也不複製或修改媒體。返回設定後，舊預覽不代表目前檔案狀態；重新掃描會清除舊結果。

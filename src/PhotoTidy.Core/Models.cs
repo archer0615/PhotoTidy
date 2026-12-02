@@ -13,7 +13,7 @@ public sealed record MediaMetadata(
     string? ContentIdentifier,
     IReadOnlyList<Evidence> Evidence,
     IReadOnlyList<string> Warnings);
-public sealed record ScannedMedia(string SourcePath, MediaKind Kind, MediaMetadata Metadata);
+public sealed record ScannedMedia(string SourcePath, MediaKind Kind, MediaMetadata Metadata, string? SourceHash = null);
 public sealed record PlanItem(
     string SourcePath,
     string TargetPath,
@@ -23,7 +23,7 @@ public sealed record PlanItem(
     DateTime? CaptureTime,
     GeoPoint? Gps,
     IReadOnlyList<Evidence> Evidence,
-    IReadOnlyList<string> Warnings);
+    IReadOnlyList<string> Warnings, string? SourceHash = null);
 public sealed record OrganizePlan(IReadOnlyList<PlanItem> Items, IReadOnlyList<string> ScanWarnings);
 public sealed record ScanProgress(string Stage, int DiscoveredCount, int MetadataReadCount, string? CurrentPath);
 

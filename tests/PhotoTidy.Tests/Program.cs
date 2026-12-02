@@ -1,4 +1,5 @@
 using PhotoTidy.Core;
+using System.Security.Cryptography;
 
 var passed = 0;
 var skipped = 0;
@@ -254,7 +255,161 @@ Run("optional progress reports and cancellation discard preview", () =>
     }
     finally { Directory.Delete(root, true); }
 });
+Run("cancel during metadata read and rescan yields a fresh complete plan", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-midcancel-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    for (var i = 0; i < 3; i++) File.WriteAllText(Path.Combine(root, $"{i}.jpg"), $"sample{i}");
+    var output = root + "-output";
+    var existing = Path.Combine(root, "existing-output");
+    Directory.CreateDirectory(existing);
+    File.WriteAllText(Path.Combine(existing, "keep.mp4"), "existing-media");
+    var protectedPaths = Directory.GetFiles(root).Concat(Directory.GetFiles(existing)).ToArray();
+    var before = protectedPaths.ToDictionary(p => p, p => (Hash: Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(p))),
+        Written: File.GetLastWriteTimeUtc(p)), StringComparer.OrdinalIgnoreCase);
+    try
+    {
+        using var cancel = new CancellationTokenSource();
+        var read = 0;
+        var reader = new CallbackReader((path, token) =>
+        {
+            if (Interlocked.Increment(ref read) == 2) cancel.Cancel();
+            token.ThrowIfCancellationRequested();
+            return new StubReader().ReadAsync(path, token);
+        });
+        var cancelled = false;
+        try { new MediaScanner(reader).PreviewAsync([root], output, cancel.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Check(cancelled && read == 2 && !Directory.Exists(output), "midscan cancellation discards partial result");
+        var fresh = new MediaScanner(new StubReader()).PreviewAsync([root], output).GetAwaiter().GetResult();
+        Check(fresh.Items.Count == 4 && !Directory.Exists(output), "rescan contains all files without creating output");
+        foreach (var path in protectedPaths)
+            Check(before[path] == (Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(path))), File.GetLastWriteTimeUtc(path)),
+                "source and existing destination media hashes and timestamps remain unchanged");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("invalid input, occupied output parent and per-file metadata failure", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-errors-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    var media = Path.Combine(root, "A.jpg");
+    File.WriteAllText(media, "unchanged");
+    var blocked = Path.Combine(root, "blocked");
+    File.WriteAllText(blocked, "occupied");
+    try
+    {
+        var scanner = new MediaScanner(new StubReader());
+        var missing = false;
+        try { scanner.PreviewAsync([Path.Combine(root, "missing")], root + "-output").GetAwaiter().GetResult(); }
+        catch (DirectoryNotFoundException) { missing = true; }
+        Check(missing, "nonexistent input rejected");
+        var occupied = false;
+        try { scanner.PreviewAsync([root], Path.Combine(blocked, "child")).GetAwaiter().GetResult(); }
+        catch (IOException) { occupied = true; }
+        Check(occupied && File.ReadAllText(blocked) == "occupied", "output parent file rejected and preserved");
+        var output = root + "-output";
+        var failing = new CallbackReader((_, _) => throw new InvalidDataException("bad metadata"));
+        var plan = new MediaScanner(failing).PreviewAsync([root], output).GetAwaiter().GetResult();
+        Check(plan.Items.Count == 1 && plan.Items[0].Category == PlanCategory.DateNeedsReview &&
+            plan.Items[0].Warnings.Any(w => w.Contains("Metadata read failed")) &&
+            plan.ScanWarnings.Any(w => w.Contains("Metadata read failed")) && !Directory.Exists(output) &&
+            File.ReadAllText(media) == "unchanged", "single file failure stays visible and read only");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("copy workflow preserves source, refuses overwrite and verifies retry", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-copy-" + Guid.NewGuid().ToString("N"));
+    var source = Path.Combine(root, "input");
+    var output = Path.Combine(root, "output");
+    Directory.CreateDirectory(source);
+    var file = Path.Combine(source, "A.jpg");
+    File.WriteAllText(file, "original content");
+    var stamp = File.GetLastWriteTimeUtc(file);
+    var digest = Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file)));
+    try
+    {
+        var scanner = new MediaScanner(new StubReader());
+        var copy = new CopyOrganizer(new StubReader());
+        var plan = scanner.PreviewAsync([source], output).GetAwaiter().GetResult();
+        var check = copy.PreflightAsync(plan, [source], output).GetAwaiter().GetResult();
+        Check(check.Items.Single().Disposition == CopyDisposition.Ready && !Directory.Exists(output), "preflight read-only destination");
+        var results = copy.CopyAsync(plan, [source], output).GetAwaiter().GetResult();
+        var target = plan.Items.Single().TargetPath;
+        Check(results.Single().Outcome == CopyOutcome.Copied &&
+            Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(target))) == digest, "copy hash");
+        var retry = copy.CopyAsync(plan, [source], output).GetAwaiter().GetResult();
+        Check(retry.Single().Outcome == CopyOutcome.AlreadyVerified, "verified retry");
+        File.WriteAllText(target, "other content");
+        var conflict = copy.CopyAsync(plan, [source], output).GetAwaiter().GetResult();
+        Check(conflict.Single().Outcome == CopyOutcome.Conflict && File.ReadAllText(target) == "other content", "never overwrite");
+        Check(Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(file))) == digest && File.GetLastWriteTimeUtc(file) == stamp,
+            "source unchanged");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("stale source content and cancellation prevent copies", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-stale-" + Guid.NewGuid().ToString("N"));
+    Directory.CreateDirectory(root);
+    var source = Path.Combine(root, "A.jpg");
+    var output = root + "-out";
+    File.WriteAllText(source, "before");
+    try
+    {
+        var scanner = new MediaScanner(new StubReader());
+        var copy = new CopyOrganizer(new StubReader());
+        var plan = scanner.PreviewAsync([root], output).GetAwaiter().GetResult();
+        var stamp = File.GetLastWriteTimeUtc(source);
+        File.WriteAllText(source, "after!");
+        File.SetLastWriteTimeUtc(source, stamp);
+        var preflight = copy.PreflightAsync(plan, [root], output).GetAwaiter().GetResult();
+        Check(preflight.Items.Single().Disposition == CopyDisposition.Conflict && !Directory.Exists(output), "hash detects same-timestamp edit");
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        var cancelled = false;
+        try { copy.CopyAsync(plan, [root], output, cts.Token).GetAwaiter().GetResult(); }
+        catch (OperationCanceledException) { cancelled = true; }
+        Check(cancelled && !Directory.Exists(output), "cancelled before copy");
+    }
+    finally { Directory.Delete(root, true); }
+});
+Run("Live Photo partial target is reported and safely resumed", () =>
+{
+    var root = Path.Combine(Path.GetTempPath(), "PhotoTidy-pair-copy-" + Guid.NewGuid().ToString("N"));
+    var source = Path.Combine(root, "input");
+    var output = Path.Combine(root, "output");
+    Directory.CreateDirectory(source);
+    File.WriteAllText(Path.Combine(source, "P.HEIC"), "photo");
+    File.WriteAllText(Path.Combine(source, "V.MOV"), "video");
+    var reader = new CallbackReader((path, _) => Task.FromResult(new MediaMetadata(
+        [new("ExifIFD:DateTimeOriginal", "2026:11:20 12:00:00", new DateTime(2026, 11, 20, 12, 0, 0), null, 0)],
+        null, "pair-id", [], [])));
+    try
+    {
+        var plan = new MediaScanner(reader).PreviewAsync([source], output).GetAwaiter().GetResult();
+        Check(plan.Items.All(i => i.PairStatus == PairStatus.Confirmed && i.Category == PlanCategory.Dated), "pair planned");
+        var first = plan.Items[0];
+        Directory.CreateDirectory(Path.GetDirectoryName(first.TargetPath)!);
+        File.Copy(first.SourcePath, first.TargetPath);
+        var service = new CopyOrganizer(reader);
+        var check = service.PreflightAsync(plan, [source], output).GetAwaiter().GetResult();
+        Check(check.Items.Count(i => i.Disposition == CopyDisposition.AlreadyVerified) == 1 &&
+            check.Items.Count(i => i.Disposition == CopyDisposition.Ready) == 1, "partial target verified");
+        var results = service.CopyAsync(plan, [source], output).GetAwaiter().GetResult();
+        Check(results.Count(i => i.Outcome == CopyOutcome.AlreadyVerified) == 1 &&
+            results.Count(i => i.Outcome == CopyOutcome.Copied) == 1, "counterpart resumed");
+        Check(plan.Items.All(i => File.ReadAllBytes(i.SourcePath).SequenceEqual(File.ReadAllBytes(i.TargetPath))), "both hashes equal");
+    }
+    finally { Directory.Delete(root, true); }
+});
 Console.WriteLine($"{passed} passed, {skipped} skipped");
+
+sealed class CallbackReader(Func<string, CancellationToken, Task<MediaMetadata>> read) : IMetadataReader
+{
+    public Task<MediaMetadata> ReadAsync(string sourcePath, CancellationToken cancellationToken = default) => read(sourcePath, cancellationToken);
+}
 
 sealed class InlineProgress(Action<ScanProgress> report) : IProgress<ScanProgress>
 {
